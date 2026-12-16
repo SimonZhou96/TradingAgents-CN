@@ -1,0 +1,120 @@
+name: tradingagents-cn
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+services:
+  web:
+    image: tradingagents-cn/web:ecs-20261214
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    mem_limit: 896m
+    cpus: 1.5
+    volumes:
+      - app_data:/app/data
+      - app_logs:/app/logs
+      - ./hk-repair-20261214/core/tools/implementations/market/sector_market_tools.py:/app/core/tools/implementations/market/sector_market_tools.py:ro
+      - ./hk-repair-20261214/app/routers/system_config.py:/app/app/routers/system_config.py:ro
+      - ./hk-repair-20261214/tradingagents/dataflows/interface.py:/app/tradingagents/dataflows/interface.py:ro
+      - ./hk-repair-20261214/core/tools/implementations/fundamentals/financial_tools.py:/app/core/tools/implementations/fundamentals/financial_tools.py:ro
+      - ./hk-repair-20261214/core/tools/implementations/social/stock_sentiment.py:/app/core/tools/implementations/social/stock_sentiment.py:ro
+      - ./hk-repair-20261214/core/tools/chip_distribution_tools.py:/app/core/tools/chip_distribution_tools.py:ro
+      - ./hk-repair-20261214/core/agents/adapters/market_analyst_v2.py:/app/core/agents/adapters/market_analyst_v2.py:ro
+      - ./research-brief-20261216/frontend/dist:/app/frontend/dist:ro
+      - ./research-brief-20261216/app/routers/analysis.py:/app/app/routers/analysis.py:ro
+      - ./reliability-p01-20261214/app/routers/config.py:/app/app/routers/config.py:ro
+      - ./research-brief-20261216/app/services/unified_analysis_engine.py:/app/app/services/unified_analysis_engine.py:ro
+      - ./research-brief-20261216/app/services/task_analysis_service.py:/app/app/services/task_analysis_service.py:ro
+      - ./research-brief-20261216-r2/trader_v2.py:/app/core/agents/adapters/trader_v2.py:ro
+      - ./reliability-p01-20261214/core/workflow/builder.py:/app/core/workflow/builder.py:ro
+      - ./foreign-data-p1b-20261214/tradingagents/constants/data_sources.py:/app/tradingagents/constants/data_sources.py:ro
+      - ./foreign-data-p1b-20261214/tradingagents/dataflows/data_source_manager.py:/app/tradingagents/dataflows/data_source_manager.py:ro
+      - ./foreign-data-p1b-20261214/tradingagents/dataflows/providers/hk/improved_hk.py:/app/tradingagents/dataflows/providers/hk/improved_hk.py:ro
+      - ./foreign-data-p1b-20261214/tradingagents/utils/stock_utils.py:/app/tradingagents/utils/stock_utils.py:ro
+      - ./foreign-data-p1b-20261214/core/tools/implementations/news/stock_news.py:/app/core/tools/implementations/news/stock_news.py:ro
+      - ./foreign-data-p1b-20261214/tradingagents/dataflows/news/google_news.py:/app/tradingagents/dataflows/news/google_news.py:ro
+      - ./foreign-data-p1b-20261214/core/tools/implementations/market/stock_market_data.py:/app/core/tools/implementations/market/stock_market_data.py:ro
+      - ./foreign-data-p1b-20261214/tradingagents/llm_adapters/deepseek_adapter.py:/app/tradingagents/llm_adapters/deepseek_adapter.py:ro
+      - ./financial-valuation-p1c-20261214/tradingagents/dataflows/providers/us/optimized.py:/app/tradingagents/dataflows/providers/us/optimized.py:ro
+      - ./financial-valuation-p1c-20261214/tradingagents/dataflows/providers/valuation.py:/app/tradingagents/dataflows/providers/valuation.py:ro
+      - ./financial-valuation-p1c-20261214/core/skill_runtime/data_access.py:/app/core/skill_runtime/data_access.py:ro
+      - ./financial-valuation-p1c-20261214/core/agents/adapters/fundamentals_analyst_v2.py:/app/core/agents/adapters/fundamentals_analyst_v2.py:ro
+      - ./peers-dcf-p1d-20261215/tradingagents/dataflows/providers/fundamentals.py:/app/tradingagents/dataflows/providers/fundamentals.py:ro
+      - ./peers-dcf-p1d-20261215/core/skill_runtime/standard_financial_apis.py:/app/core/skill_runtime/standard_financial_apis.py:ro
+      - ./peers-dcf-p1d-20261215/core/tools/implementations/fundamentals/valuation/dcf_valuation.py:/app/core/tools/implementations/fundamentals/valuation/dcf_valuation.py:ro
+      - ./peers-dcf-p1d-20261215/core/tools/implementations/fundamentals/valuation/comparable_valuation.py:/app/core/tools/implementations/fundamentals/valuation/comparable_valuation.py:ro
+      - ./peers-dcf-p1d-20261215/core/tools/implementations/fundamentals/stock_fundamentals.py:/app/core/tools/implementations/fundamentals/stock_fundamentals.py:ro
+      - ./peers-dcf-p1d-20261215/core/tools/implementations/fundamentals/standard_financial_tools.py:/app/core/tools/implementations/fundamentals/standard_financial_tools.py:ro
+      - ./research-brief-20261216/app/models/analysis.py:/app/app/models/analysis.py:ro
+      - ./research-brief-20261216/app/routers/reports.py:/app/app/routers/reports.py:ro
+      - ./research-brief-20261216/app/utils/report_saver.py:/app/app/utils/report_saver.py:ro
+      - ./research-brief-20261216/core/agents/trader.py:/app/core/agents/trader.py:ro
+      - ./research-brief-20261216/core/api/workflow_api.py:/app/core/api/workflow_api.py:ro
+      - ./research-brief-20261216/core/workflow/templates/v2_stock_analysis_workflow.py:/app/core/workflow/templates/v2_stock_analysis_workflow.py:ro
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      retries: 5
+      start_period: 120s
+    logging: *logging
+  mongo:
+    image: mongo:7.0
+    restart: unless-stopped
+    mem_limit: 384m
+    command: [mongod, --wiredTigerCacheSizeGB, "0.25", --bind_ip_all]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGODB_USERNAME:?required}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_PASSWORD:?required}
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: [CMD, mongosh, --quiet, --eval, "quit(db.adminCommand('ping').ok ? 0 : 1)"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    logging: *logging
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    mem_limit: 64m
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?required}
+    command: [sh, -c, 'exec redis-server --appendonly yes --maxmemory 32mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    logging: *logging
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    logging: *logging
+volumes:
+  app_data:
+  app_logs:
+  mongo_data:
+  redis_data:
+  caddy_data:
+  caddy_config:

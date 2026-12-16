@@ -1,12 +1,12 @@
 # TradingAgents-CN 社区版（Community Edition）
 
-**English**: TradingAgents-CN Community Edition is a hybrid-licensed (Apache-2.0 core engine + proprietary source-available application layer) multi-agent stock research assistant for the Chinese A-share market. It orchestrates LLM-based analyst agents for debate-style research, natural-language stock screening, paper trading and study courses. For learning and research only — **not investment advice**.
+**English**: TradingAgents-CN Community Edition is a hybrid-licensed (Apache-2.0 core engine + proprietary source-available application layer) multi-agent stock research assistant for the Chinese A-share market. It saves research time by gathering market data, fundamentals and news, summarizing the evidence, and highlighting open questions. It also supports natural-language stock screening, paper trading and study courses. For learning and research only — **not investment advice**.
 
 [![License](https://img.shields.io/badge/License-Hybrid_(Apache--2.0_+_Proprietary)-blue.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11-blue.svg)](https://www.python.org/)
 [![Vue](https://img.shields.io/badge/Vue-3-brightgreen.svg)](https://vuejs.org/)
 
-基于多智能体协作的 A 股研究辅助系统。由多个扮演不同角色（大盘/板块/市场/基本面/新闻分析师，乐观/审慎研究员等）的 AI 智能体协作完成研究流程，帮助你系统化学习多智能体框架与 AI 大模型在股票研究中的应用。
+TradingAgents-CN 是面向 A 股的多智能体研究助手，帮助你缩短查资料、核数据和整理证据的时间。它汇总行情、基本面和新闻，梳理各情景的依据、关键风险和待核问题，方便你继续查证。
 
 > 本项目是研究辅助工具，所有 AI 生成内容仅供学习参考，**不构成投资建议**。
 
@@ -27,7 +27,7 @@
 
 感谢 [Tauric Research](https://github.com/TauricResearch) 团队创造的革命性多智能体交易框架 [TradingAgents](https://github.com/TauricResearch/TradingAgents)！
 
-**我们的定位与使命**：专注学习与研究，提供中文化学习中心与工具，合规友好，支持 A 股的分析与教学，推动 AI 金融技术在中文社区的普及与正确使用。
+**研究助手的工作范围**是调用工具获取数据和指标，整理来源、数据日期及影响解读的条件。模型重点做摘要、对照和风险梳理，遇到证据不足时列出待核问题。现有报告中的「乐观／中性／审慎」是模型的情景判断，重跑时可能变化。项目也提供中文学习材料，帮助用户了解多智能体在股票研究中的应用。
 
 ## V3.0 发布主线 —— 从分析工具走向 AI 助手
 
@@ -95,7 +95,7 @@
 
 ## 核心功能
 
-- **单股研究**：多智能体辩论式分析（5 级深度），多情景观点呈现
+- **单股研究**：汇总行情、基本面和新闻，按 5 级深度整理各情景的依据与风险
 - **通用研究**：自然语言提问，研究任意市场主题
 - **股票筛选**：自然语言 + 条件筛选，从 6000+ 只股票中发现标的
 - **选股助手**：按研究需求描述匹配候选股票池

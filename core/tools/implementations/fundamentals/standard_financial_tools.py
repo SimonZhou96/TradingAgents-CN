@@ -417,7 +417,7 @@ def get_peer_relative_growth_tool(
     tool_id="get_historical_financial_annual_series_tool",
     name="历史年报财务序列",
     description=(
-        "结构化返回单只 A 股最近 N 年年报财务序列。"
+        "结构化返回单只A股或港股最近 N 年年报财务序列。"
         "适合长期财务质量、盈利稳定性、现金流质量等场景，"
         "避免从 get_income_analysis 的 Markdown 和混合季度序列中抠数。"
     ),
@@ -453,13 +453,13 @@ def get_peer_relative_growth_tool(
     related_tools=["get_profitability_stability_metrics_tool", "get_cashflow_quality_trend_tool", "get_income_analysis"],
 )
 def get_historical_financial_annual_series_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A股或港股股票代码，如600519、01810、1810.HK"],
     years: Annotated[int, "年报年数，默认 10，最大 15"] = 10,
 ) -> str:
     """获取结构化历史年报财务序列。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股或港股股票代码，如600519、01810、1810.HK
         years: 年报年数，默认 10，最大 15
 
     Returns:
@@ -511,13 +511,13 @@ def get_historical_financial_annual_series_tool(
     related_tools=["get_historical_financial_annual_series_tool", "get_quality_factor_bundle_tool"],
 )
 def get_profitability_stability_metrics_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A股或港股股票代码，如600519、01810、1810.HK"],
     years: Annotated[int, "年报年数，默认 10，最大 15"] = 10,
 ) -> str:
     """获取结构化盈利稳定性指标。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股或港股股票代码，如600519、01810、1810.HK
         years: 年报年数，默认 10，最大 15
 
     Returns:
@@ -555,13 +555,13 @@ def get_profitability_stability_metrics_tool(
     related_tools=["get_historical_financial_annual_series_tool", "get_growth_cashflow_factor_bundle_tool", "get_cashflow_analysis"],
 )
 def get_cashflow_quality_trend_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A股或港股股票代码，如600519、01810、1810.HK"],
     years: Annotated[int, "年报年数，默认 10，最大 15"] = 10,
 ) -> str:
     """获取结构化现金流质量趋势。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股或港股股票代码，如600519、01810、1810.HK
         years: 年报年数，默认 10，最大 15
 
     Returns:
@@ -610,7 +610,7 @@ def get_cashflow_quality_trend_tool(
     related_tools=["get_current_valuation_snapshot_tool", "get_value_factor_bundle_tool", "get_stock_fundamentals_unified"],
 )
 def get_historical_valuation_percentile_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A股、港股或美股代码，如600519、01810、AAPL"],
     metrics: Annotated[str, "逗号分隔指标，如 pe_ttm,pb,ps_ttm,pcf_ttm"] = "pe_ttm,pb,ps_ttm",
     lookback_years: Annotated[int, "回看年数，默认 5，最大 15"] = 5,
     as_of_date: Annotated[Optional[str], "分析日期 YYYY-MM-DD，默认今天"] = None,
@@ -618,7 +618,7 @@ def get_historical_valuation_percentile_tool(
     """获取结构化历史估值分位。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股、港股或美股代码，如600519、01810、AAPL
         metrics: 逗号分隔指标，如 pe_ttm,pb,ps_ttm,pcf_ttm
         lookback_years: 回看年数，默认 5，最大 15
         as_of_date: 分析日期 YYYY-MM-DD，默认今天
@@ -667,11 +667,11 @@ def get_historical_valuation_percentile_tool(
     returns="返回 JSON 字符串，包含 query、symbol、name、exchange、industry、listing_status、coverage、warnings。",
     example="get_security_master_tool(symbol='600519') 或 get_security_master_tool(symbol='科大讯飞')",
 )
-def get_security_master_tool(symbol: Annotated[str, "A 股股票代码或股票名称，如 600519、科大讯飞、贵州茅台"]) -> str:
+def get_security_master_tool(symbol: Annotated[str, "A股名称/代码或港美股代码，如600519、01810、AAPL"]) -> str:
     """获取证券主数据。
 
     Args:
-        symbol: A 股股票代码或股票名称，如 600519、科大讯飞、贵州茅台
+        symbol: A股名称/代码或港美股代码，如600519、01810、AAPL
 
     Returns:
         str: JSON 字符串。解析后的字段结构同
@@ -922,11 +922,11 @@ def get_drawdown_metrics_tool(
     returns="返回 JSON 字符串，包含 current_price、metrics、data_source、warnings。",
     example="get_current_valuation_snapshot_tool(symbol='600519')",
 )
-def get_current_valuation_snapshot_tool(symbol: Annotated[str, "A 股股票代码，如 600519、000001"]) -> str:
+def get_current_valuation_snapshot_tool(symbol: Annotated[str, "A股、港股或美股代码，如600519、01810、AAPL"]) -> str:
     """获取当前估值快照。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股、港股或美股代码；港美股使用可选供应商快照，不跨币种推算
 
     Returns:
         str: JSON 字符串。解析后的字段结构同
@@ -969,13 +969,13 @@ def get_current_valuation_snapshot_tool(symbol: Annotated[str, "A 股股票代�
     example="get_debt_solvency_trend_tool(symbol='600519', years=10)",
 )
 def get_debt_solvency_trend_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A股或港股股票代码，如600519、01810、1810.HK"],
     years: Annotated[int, "年报年数，默认10，最大15"] = 10,
 ) -> str:
     """获取偿债能力长期趋势。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股或港股股票代码，如600519、01810、1810.HK
         years: 年报年数，默认10，最大15
 
     Returns:
@@ -1069,14 +1069,14 @@ def get_peer_group_tool(
     example="get_peer_relative_valuation_tool(symbol='600519', metrics='pe,pb,ps')",
 )
 def get_peer_relative_valuation_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A/港/美股代码，如600519、01810、AAPL"],
     metrics: Annotated[str, "逗号分隔指标，如 pe,pb,ps"] = "pe,pb,ps",
     peer_limit: Annotated[int, "同行样本上限，默认200"] = 200,
 ) -> str:
     """获取同业相对估值。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A/港/美股代码，如600519、01810、AAPL
         metrics: 逗号分隔指标，如 pe,pb,ps
         peer_limit: 同行样本上限，默认200
 
@@ -1259,13 +1259,13 @@ def get_risk_event_flags_tool(
     example="get_margin_stability_metrics_tool(symbol='600519', years=10)",
 )
 def get_margin_stability_metrics_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A股或港股股票代码，如600519、01810、1810.HK"],
     years: Annotated[int, "年报年数，默认10，最大15"] = 10,
 ) -> str:
     """获取利润率稳定性指标。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股或港股股票代码，如600519、01810、1810.HK
         years: 年报年数，默认10，最大15
 
     Returns:
@@ -1308,13 +1308,13 @@ def get_margin_stability_metrics_tool(
     example="get_capital_efficiency_trend_tool(symbol='600519', years=10)",
 )
 def get_capital_efficiency_trend_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A股或港股股票代码，如600519、01810、1810.HK"],
     years: Annotated[int, "年报年数，默认10，最大15"] = 10,
 ) -> str:
     """获取资本效率趋势。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股或港股股票代码，如600519、01810、1810.HK
         years: 年报年数，默认10，最大15
 
     Returns:
@@ -1357,13 +1357,13 @@ def get_capital_efficiency_trend_tool(
     example="get_growth_quality_metrics_tool(symbol='600519', years=10)",
 )
 def get_growth_quality_metrics_tool(
-    symbol: Annotated[str, "A 股股票代码，如 600519、000001"],
+    symbol: Annotated[str, "A股或港股股票代码，如600519、01810、1810.HK"],
     years: Annotated[int, "年报年数，默认10，最大15"] = 10,
 ) -> str:
     """获取成长质量指标。
 
     Args:
-        symbol: A 股股票代码，如 600519、000001
+        symbol: A股或港股股票代码，如600519、01810、1810.HK
         years: 年报年数，默认10，最大15
 
     Returns:

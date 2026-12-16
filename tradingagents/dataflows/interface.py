@@ -88,7 +88,9 @@ def _get_enabled_hk_data_sources() -> list:
 
                 # 映射数据源类型
                 ds_type = ds.get('type', '').lower()
-                if ds_type in ['akshare', 'yfinance', 'finnhub']:
+                if ds_type == 'yahoo_finance':
+                    ds_type = 'yfinance'
+                if ds_type in ['akshare', 'yfinance', 'finnhub', 'futu']:
                     enabled_sources.append({
                         'type': ds_type,
                         'priority': ds.get('priority', 0)
@@ -1802,7 +1804,16 @@ def get_hk_stock_data_unified(symbol: str, start_date: str = None, end_date: str
 
         # 按优先级尝试各个数据源
         for source in enabled_sources:
-            if source == 'akshare' and AKSHARE_HK_AVAILABLE:
+            if source == 'futu':
+                try:
+                    from .providers.futu import get_stock_data
+                    result = get_stock_data(symbol, start_date, end_date)
+                    if result:
+                        return result
+                except Exception as exc:
+                    logger.warning("Futu 港股行情不可用，继续其他来源: %s", exc)
+
+            elif source == 'akshare' and AKSHARE_HK_AVAILABLE:
                 try:
                     logger.info(f"🔄 使用AKShare获取港股数据: {symbol}")
                     result = get_hk_stock_data_akshare(symbol, start_date, end_date)

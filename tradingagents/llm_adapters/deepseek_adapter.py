@@ -421,20 +421,7 @@ class ChatDeepSeek(ChatOpenAI):
             AI消息响应
         """
         
-        # 处理输入
-        if isinstance(input, str):
-            messages = [HumanMessage(content=input)]
-        else:
-            messages = input
-        
-        # 调用生成方法
-        result = self._generate(messages, **kwargs)
-        
-        # 返回第一个生成结果的消息
-        if result.generations:
-            return result.generations[0].message
-        else:
-            return AIMessage(content="")
+        return super().invoke(input, config=config, **kwargs)
 
 
 def create_deepseek_llm(

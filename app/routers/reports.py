@@ -417,6 +417,7 @@ async def get_report_detail(
                 "updated_at": to_iso(updated_at_tz),
                 "analysts": r.get("analysts", []),
                 "research_depth": r.get("research_depth", 1),
+                "research_brief": r.get("research_brief") is True,
                 "summary": r.get("summary", ""),
                 "reports": cleaned_reports,  # 🔥 使用清理后的 reports
                 "source": "unified_analysis_tasks" if tasks_doc.get("task_type") else "analysis_tasks",
@@ -469,6 +470,7 @@ async def get_report_detail(
                 "updated_at": updated_at_tz.isoformat() if updated_at_tz else str(updated_at),
                 "analysts": doc.get("analysts", []),
                 "research_depth": doc.get("research_depth", 1),
+                "research_brief": doc.get("research_brief") is True,
                 "summary": doc.get("summary", ""),
                 "reports": cleaned_reports,  # 🔥 使用清理后的 reports
                 "source": doc.get("source", "unknown"),

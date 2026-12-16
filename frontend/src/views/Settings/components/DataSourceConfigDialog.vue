@@ -97,7 +97,7 @@
       </el-form-item>
 
       <!-- API Key 输入框 -->
-      <el-form-item :label="apiKeyLabel" prop="api_key">
+      <el-form-item v-if="formData.type !== 'futu'" :label="apiKeyLabel" prop="api_key">
         <el-input
           v-model="formData.api_key"
           type="password"
@@ -649,6 +649,13 @@ const allDataSourceTypes = [
     value: 'qmt',
     register_url: 'https://dict.thinktrader.net/nativeApi/code_examples.html',
     register_guide: 'QMT 需要本地安装并启动 QMT/xtquant。当前界面可直接配置安装目录、端口范围、初始化市场和自动补数等参数。'
+  },
+
+  {
+    label: 'Futu OpenD',
+    value: 'futu',
+    register_url: 'https://openapi.futunn.com/futu-api-doc/',
+    register_guide: '连接已登录的 OpenD，端点填写 tcp://host:11111，无需 API Key。首版提供港美股日线和行情快照。'
   },
 
   // 专业数据源

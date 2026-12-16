@@ -125,6 +125,10 @@ def _get_financial_data_from_cache_or_api(symbol: str, limit: int = 8) -> Option
     优先读 MongoDB stock_financial_data 集合，如果没有则调 Tushare API。
     返回标准化后的数据（含 raw_data.income_statement 等列表）。
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    if not StockUtils.is_china_stock(symbol):
+        logger.info('专项财务工具未实现该市场，跳过A股接口: %s', symbol)
+        return None
     code6 = str(symbol).replace('.SH', '').replace('.SZ', '').replace('.BJ', '').zfill(6)
 
     # 1. 尝试 MongoDB 缓存

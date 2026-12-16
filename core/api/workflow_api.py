@@ -29,6 +29,7 @@ from core.workflow.templates import (
     V2_ETF_ANALYSIS_WORKFLOW,
 )
 from ..workflow.default_workflow_provider import get_default_workflow_provider
+from ..workflow.templates.v2_stock_analysis_workflow import build_stock_research_brief_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -757,8 +758,9 @@ class WorkflowAPI:
         Returns:
             执行结果
         """
-        # 尝试从数据库或文件加载工作流
-        data = self.get(workflow_id)
+        research_brief = workflow_id == V2_STOCK_ANALYSIS_WORKFLOW.id and inputs.get("research_brief") is True
+        # 简报在本次执行派生，不改动任何已保存的工作流。
+        data = build_stock_research_brief_workflow().to_dict() if research_brief else self.get(workflow_id)
 
         # 如果找不到，尝试从系统预置工作流加载
         if data is None:
@@ -785,6 +787,8 @@ class WorkflowAPI:
             engine = WorkflowEngine(legacy_config=legacy_config, task_id=task_id)
             engine.load(definition)
             result = engine.execute(prepared_inputs, progress_callback=progress_callback)
+            if research_brief:
+                result.pop("final_trade_decision", None)
 
             return {
                 "success": True,

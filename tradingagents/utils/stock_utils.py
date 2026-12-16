@@ -60,7 +60,7 @@ class StockUtils:
             return StockMarket.HONG_KONG
 
         # 美股：1-5位字母
-        if re.match(r'^[A-Z]{1,5}$', ticker):
+        if re.fullmatch(r'(?:US\.)?[A-Z]{1,5}(?:[.-][A-Z]{1,2})?', ticker):
             return StockMarket.US
 
         return StockMarket.UNKNOWN

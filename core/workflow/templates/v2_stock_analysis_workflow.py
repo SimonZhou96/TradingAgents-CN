@@ -331,3 +331,17 @@ V2_STOCK_ANALYSIS_WORKFLOW = WorkflowDefinition(
     ],
 )
 
+
+def build_stock_research_brief_workflow() -> WorkflowDefinition:
+    """Build the per-run brief graph from the full template."""
+    retained = {
+        "start", "parallel_analysts", "market_analyst_v2", "fundamentals_analyst_v2",
+        "news_analyst_v2", "merge_analysts", "trader_v2", "end",
+    }
+    workflow = V2_STOCK_ANALYSIS_WORKFLOW.model_copy(deep=True)
+    workflow.nodes = [node for node in workflow.nodes if node.id in retained]
+    workflow.edges = [edge for edge in workflow.edges if edge.source in retained and edge.target in retained]
+    workflow.edges.append(EdgeDefinition(id="e_brief", source="merge_analysts", target="trader_v2"))
+    workflow.get_node("trader_v2").config["research_brief"] = True
+    return workflow
+

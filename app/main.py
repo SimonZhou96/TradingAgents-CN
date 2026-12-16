@@ -575,7 +575,8 @@ async def lifespan(app: FastAPI):
             preferred_sources = await get_preferred_sources_from_db()
             await multi_source_service.run_full_sync(force=False, preferred_sources=preferred_sources)
 
-        asyncio.create_task(run_sync_with_sources())
+        if settings.SYNC_STOCK_BASICS_ENABLED:
+            asyncio.create_task(run_sync_with_sources())
 
         # 配置调度：优先使用 CRON，其次使用 HH:MM
         # 🔥 定时任务也需要从数据库读取最新的数据源优先级

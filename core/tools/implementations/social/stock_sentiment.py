@@ -237,6 +237,9 @@ def get_stock_sentiment_unified(
                 logger.info(f"🔍 [统一情绪工具] 查询参数: symbol={clean_ticker}, start_time={start_time}, end_time={end_time}")
                 # 继续使用备用数据源
             
+            if is_hk and (not user_uploaded_data or len(user_uploaded_data) < 5):
+                return '港股社媒情绪待核：当前没有足够的用户上传样本；不将A股新闻作为港股社媒数据。'
+
             # 如果没有用户上传的数据或数据不足，使用备用数据源
             if not user_uploaded_data or len(user_uploaded_data) < 5:
                 if user_uploaded_data:

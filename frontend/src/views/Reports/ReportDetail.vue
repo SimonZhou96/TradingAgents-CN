@@ -33,7 +33,7 @@
                   <el-tag type="info" style="cursor: help;">{{ report.model_info }}</el-tag>
                 </el-tooltip>
               </span>
-              <span v-if="report.research_depth" class="meta-item">
+              <span v-if="report.research_depth && !report.research_brief" class="meta-item">
                 <el-icon><DataAnalysis /></el-icon>
                 <el-tooltip :content="getResearchDepthDescription(report.research_depth)" placement="top">
                   <el-tag type="warning" style="cursor: help;">深度: {{ report.research_depth }}</el-tag>
@@ -200,6 +200,7 @@ interface ReportDetailData {
   analysts: string[]
   model_info?: string
   research_depth?: number
+  research_brief?: boolean
   recommendation?: string
   reports: Record<string, any>
   confidence_score?: number

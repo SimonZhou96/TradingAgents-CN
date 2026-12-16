@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     QUEUE_MAX_SIZE: int = Field(default=10000)
     QUEUE_VISIBILITY_TIMEOUT: int = Field(default=300)  # 5分钟
     QUEUE_MAX_RETRIES: int = Field(default=3)
+    WORKER_MAX_CONCURRENT: int = Field(default=3, ge=1)
     WORKER_HEARTBEAT_INTERVAL: int = Field(default=30)  # 30秒
 
 

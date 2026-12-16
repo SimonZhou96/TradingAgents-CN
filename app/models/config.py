@@ -177,6 +177,7 @@ class DataSourceType(str, Enum):
     # 专业数据源
     WIND = "wind"
     CHOICE = "choice"
+    FUTU = "futu"
     QMT = "qmt"
 
     # 其他数据源

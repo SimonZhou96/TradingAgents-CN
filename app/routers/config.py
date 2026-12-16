@@ -423,7 +423,6 @@ def _sanitize_llm_configs(items, providers_dict=None):
                 result.append(LLMConfig(**data))
             except Exception as e:
                 # 🔥 容错处理：如果某个配置处理失败（比如模型目录中已删除），跳过该配置
-                logger.warning(f"⚠️ 处理LLM配置失败，跳过: {item.model_dump() if hasattr(item, 'model_dump') else item}, 错误: {e}")
                 continue
 
         return result
@@ -1010,7 +1009,6 @@ async def add_llm_config(
     _check_jdyun_mode_protected()
     try:
         logger.info(f"🔧 添加/更新大模型配置开始")
-        logger.info(f"📊 请求数据: {request.model_dump()}")
         logger.info(f"🏷️ 厂家: {request.provider}, 模型: {request.model_name}")
 
         # 创建LLM配置
@@ -1686,7 +1684,6 @@ async def update_data_source_config(
                 # 处理 API Key
                 if 'api_key' in _req:
                     api_key = _req.get('api_key')
-                    logger.info(f"🔍 [API Key 验证] 收到的 API Key: {repr(api_key)} (类型: {type(api_key).__name__}, 长度: {len(api_key) if api_key else 0})")
 
                     # 如果是 None 或空字符串，保留原值（不更新）
                     if api_key is None or api_key == '':
@@ -1699,8 +1696,6 @@ async def update_data_source_config(
                         # 对数据库中的完整 API Key 进行相同的截断处理
                         if ds_config.api_key:
                             truncated_db_key = _truncate_api_key(ds_config.api_key)
-                            logger.info(f"🔍 [API Key 验证] 数据库原值截断后: {truncated_db_key}")
-                            logger.info(f"🔍 [API Key 验证] 收到的值: {api_key}")
 
                             # 比较截断后的值
                             if api_key == truncated_db_key:
@@ -1727,7 +1722,6 @@ async def update_data_source_config(
                         _req['api_key'] = ds_config.api_key or ""
                     # 如果是新输入的密钥，必须验证有效性
                     elif not is_valid_api_key(api_key):
-                        logger.error(f"❌ [API Key 验证] 验证失败: '{api_key}' (长度: {len(api_key)})")
                         logger.error(f"   - 长度检查: {len(api_key)} >= 5? {len(api_key) >= 5}")
                         logger.error(f"   - 占位符前缀检查: startswith('your_')? {api_key.startswith('your_')}, startswith('your-')? {api_key.startswith('your-')}")
                         logger.error(f"   - 占位符后缀检查: endswith('_here')? {api_key.endswith('_here')}, endswith('-here')? {api_key.endswith('-here')}")
@@ -1742,7 +1736,6 @@ async def update_data_source_config(
                 # 处理 API Secret
                 if 'api_secret' in _req:
                     api_secret = _req.get('api_secret')
-                    logger.info(f"🔍 [API Secret 验证] 收到的 API Secret: {repr(api_secret)} (类型: {type(api_secret).__name__}, 长度: {len(api_secret) if api_secret else 0})")
 
                     # 如果是 None 或空字符串，保留原值（不更新）
                     if api_secret is None or api_secret == '':
@@ -1755,8 +1748,6 @@ async def update_data_source_config(
                         # 对数据库中的完整 API Secret 进行相同的截断处理
                         if ds_config.api_secret:
                             truncated_db_secret = _truncate_api_key(ds_config.api_secret)
-                            logger.info(f"🔍 [API Secret 验证] 数据库原值截断后: {truncated_db_secret}")
-                            logger.info(f"🔍 [API Secret 验证] 收到的值: {api_secret}")
 
                             # 比较截断后的值
                             if api_secret == truncated_db_secret:
@@ -1783,7 +1774,6 @@ async def update_data_source_config(
                         _req['api_secret'] = ds_config.api_secret or ""
                     # 如果是新输入的密钥，必须验证有效性
                     elif not is_valid_api_key(api_secret):
-                        logger.error(f"❌ [API Secret 验证] 验证失败: '{api_secret}' (长度: {len(api_secret)})")
                         logger.error(f"   - 长度检查: {len(api_secret)} >= 5? {len(api_secret) >= 5}")
                         raise HTTPException(
                             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1858,7 +1848,7 @@ async def update_data_source_config(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"更新数据源配置失败: {str(e)}"
+            detail="更新数据源配置失败，请检查字段格式或服务状态"
         )
 
 
@@ -2646,7 +2636,6 @@ async def save_model_catalog(
     """保存或更新模型目录"""
     try:
         logger.info(f"📝 收到保存模型目录请求: provider={request.provider}, models数量={len(request.models)}")
-        logger.info(f"📝 请求数据: {request.model_dump()}")
 
         # 转换为 ModelInfo 列表
         models = [ModelInfo(**m) for m in request.models]

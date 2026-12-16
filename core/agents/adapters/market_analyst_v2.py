@@ -219,6 +219,14 @@ class MarketAnalystV2(AnalystAgent):
             else:
                 raise ValueError("LLM not initialized")
 
+            market_calls = [entry for entry in getattr(self, '_tool_call_summaries_collected', [])
+                            if entry.get('tool_name') == 'get_stock_market_data_unified']
+            if market_calls and all(
+                not entry.get('success') or '[MARKET_DATA_UNAVAILABLE]' in entry.get('result_preview', '') or '所有启用的数据源都不可用' in entry.get('result_preview', '')
+                for entry in market_calls
+            ):
+                report = '[MARKET_DATA_UNAVAILABLE]\n核心行情不可用，本次技术研究不可用；不得将数据缺失解释为中性或方向性证据。'
+
             report = self._sanitize_report(report)
 
             result = {self.output_field: report}

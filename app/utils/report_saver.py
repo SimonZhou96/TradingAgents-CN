@@ -145,8 +145,8 @@ async def save_analysis_report(
     reports: Dict[str, str],
     decision: Dict[str, Any],
     recommendation: str,
-    confidence_score: float,
-    risk_level: str,
+    confidence_score: Optional[float],
+    risk_level: Optional[str],
     summary: str = "",
     key_points: list = None,
     task_id: str = "",
@@ -159,7 +159,8 @@ async def save_analysis_report(
     engine: str = "v2",
     user_id: Optional[str] = None,
     performance_metrics: Dict[str, Any] = None,
-    task_type: Optional[str] = None
+    task_type: Optional[str] = None,
+    research_brief: bool = False,
 ) -> str:
     """
     保存分析报告到 analysis_reports 集合（统一方法）
@@ -238,6 +239,9 @@ async def save_analysis_report(
     # 如果有 user_id，添加到文档
     if user_id:
         document["user_id"] = user_id
+
+    if research_brief:
+        document["research_brief"] = True
 
     # 保存到 MongoDB
     result = await db.analysis_reports.insert_one(document)

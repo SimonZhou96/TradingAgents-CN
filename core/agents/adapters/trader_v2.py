@@ -70,6 +70,9 @@ TRADER_FORBIDDEN_TERMS: Tuple[str, ...] = (
 TRADER_REQUIRED_SECTIONS: Tuple[str, ...] = (
     "一句话结论", "为什么这么看",
 )
+BRIEF_EVIDENCE_SECTIONS = (
+    ("行情", "market_report"), ("基本面", "fundamentals_report"), ("新闻与公告", "news_report"),
+)
 
 
 # 尝试导入工具函数
@@ -138,6 +141,7 @@ class TraderV2(TraderAgent):
             AgentInput(name="sentiment_report", type="string", description="情绪分析报告", required=False, source="state", state_field="sentiment_report", producer_hint="social_analyst_v2"),
             AgentInput(name="index_report", type="string", description="大盘分析报告", required=False, source="state", state_field="index_report", producer_hint="index_analyst_v2"),
             AgentInput(name="sector_report", type="string", description="板块分析报告", required=False, source="state", state_field="sector_report", producer_hint="sector_analyst_v2"),
+            AgentInput(name="risk_assessment", type="string", description="风险审阅结论", required=False, source="state", state_field="risk_assessment", producer_hint="risk_manager_v2"),
             AgentInput(name="bull_report", type="string", description="乐观情景研究报告", required=False, source="state", state_field="bull_report", producer_hint="bull_researcher_v2"),
             AgentInput(name="bear_report", type="string", description="审慎情景研究报告", required=False, source="state", state_field="bear_report", producer_hint="bear_researcher_v2"),
         ],
@@ -161,6 +165,34 @@ class TraderV2(TraderAgent):
 
     # 输出字段名（与报告格式化器期望的字段名一致）
     output_field = "trader_investment_plan"
+
+    def _supports_report_only(self, state: Dict[str, Any]) -> bool:
+        return (state.get("node_config") or {}).get("research_brief") is True
+
+    def _build_brief_fallback(self, state: Dict[str, Any], error: str) -> Dict[str, Any]:
+        reason = "模型账户余额不足" if "insufficient balance" in error.lower() else "简报模型暂时不可用"
+        coverage = []
+        for title, key in BRIEF_EVIDENCE_SECTIONS:
+            report = state.get(key)
+            if isinstance(report, dict):
+                report = report.get("content") if report.get("success") is not False else None
+            available = isinstance(report, str) and bool(report.strip()) and not any(
+                marker in report for marker in ("[MARKET_DATA_UNAVAILABLE]", "工具执行或模型生成未完成")
+            )
+            status = "已有报告，见下方详情。" if available else "待核，当前未取得完整资料。"
+            coverage.append(f"- {title}：{status}")
+
+        evidence = "\n".join(coverage)
+        return {
+            "content": (
+                f"## 近期变化\n{reason}，本次未生成模型摘要。\n\n"
+                f"## 关键证据\n{evidence}\n\n"
+                "## 风险与限制\n部分资料可能缺失，请核对详细报告中的来源和日期。\n\n"
+                "## 后续待核\n核对标为待核的资料；模型恢复可用后可重新生成摘要。"
+            ),
+            "success": True,
+            "brief_status": "degraded",
+        }
     
     def _build_system_prompt(self, state: Dict[str, Any] = None) -> str:
         """
@@ -177,6 +209,11 @@ class TraderV2(TraderAgent):
         
         if state is None:
             state = {}
+
+        if self._supports_report_only(state):
+            return """你负责整理股票研究简报。只使用提供的材料，保留可核对的来源和数据日期。区分原始事实、来源中的观点和待查问题。
+若资料缺失、相互矛盾或无法核对，明确列出。不要生成方向评级、置信度、主观风险分、价格预测或交易建议。
+用 Markdown 写四个章节：近期变化、关键证据、风险与限制、后续待核。"""
         
         # 从 state 中提取必要的变量（如果系统提示词模板需要）
         # 注意：虽然系统提示词通常不需要变量，但某些模板可能需要 ticker、current_date 等
@@ -236,7 +273,7 @@ class TraderV2(TraderAgent):
 ## 重要说明
 
     - **基于已有数据**：你只能使用提供的分析报告与上游研究结论生成用户版研究简报
-    - **风险审阅已在上游完成**：本阶段负责整合表达，不再重新生成交易计划或风险控制方案
+    - **风险审阅**：使用上游实际提供的风险审阅结果；未提供时说明限制，不声称已完成审阅。本阶段负责整合表达，不重新生成交易计划或风险控制方案
     - **不引入外部推断**：不得使用模型内部知识、材料外信息或额外价格推演补足结论
 
 **免责声明**：
@@ -288,6 +325,17 @@ class TraderV2(TraderAgent):
 
             # 提取简报内容（兼容字典/字符串两种输出形态）
             decision_value = result.get(self.output_field, "")
+            if (
+                self._supports_report_only(state)
+                and isinstance(decision_value, dict)
+                and decision_value.get("success") is False
+            ):
+                result[self.output_field] = self._build_brief_fallback(state, str(decision_value.get("error") or ""))
+                result["trader_plan_validation_status"] = "failed"
+                if recorder:
+                    recorder.record_parsed_output(result[self.output_field])
+                    recorder.set_validation(validation_status="failed", validation_error="简报模型不可用，已保留资料状态")
+                return result
             if isinstance(decision_value, dict):
                 decision_text = (
                     decision_value.get("content", "")
@@ -316,7 +364,9 @@ class TraderV2(TraderAgent):
                 recorder.record_parsed_output(decision_value if isinstance(decision_value, dict) else decision_text)
 
             # 🔥 合规校验（让错误显式化，不静默兜底）
-            validation_warning = self._validate_trader_output(decision_text)
+            validation_warning = self._validate_trader_output(
+                decision_text, research_brief=self._supports_report_only(state),
+            )
 
             # 🔥 P2: 执行断言（非阻塞）。TraderV2 继承 TraderAgent（非 ManagerAgent），
             # 直接调用 assertion_executor 单例（parsed=None，因为输出是 Markdown）。
@@ -390,7 +440,7 @@ class TraderV2(TraderAgent):
             if recorder:
                 recorder.finish()
 
-    def _validate_trader_output(self, text: str) -> Optional[str]:
+    def _validate_trader_output(self, text: str, *, research_brief: bool = False) -> Optional[str]:
         """
         校验 LLM 输出的合规性和结构完整性。
 
@@ -416,7 +466,8 @@ class TraderV2(TraderAgent):
             warnings.append(f"检测到不合规术语: {found_forbidden}")
 
         # 2. 结构完整性检查（必备章节标记）
-        missing_sections = [s for s in TRADER_REQUIRED_SECTIONS if s not in text]
+        sections = ("近期变化", "关键证据", "风险与限制", "后续待核") if research_brief else TRADER_REQUIRED_SECTIONS
+        missing_sections = [section for section in sections if section not in text]
         if missing_sections:
             warnings.append(f"缺少必备章节: {missing_sections}")
 
@@ -453,6 +504,14 @@ class TraderV2(TraderAgent):
         
         if state is None:
             state = {}
+
+        if self._supports_report_only(state):
+            evidence = []
+            for title, key in BRIEF_EVIDENCE_SECTIONS:
+                report = all_reports.get(key)
+                content = report.get("content") if isinstance(report, dict) else report
+                evidence.append(f"## {title}\n{content or '资料缺失，待核。'}")
+            return f"标的 {ticker}，分析日期 {analysis_date}\n\n" + "\n\n".join(evidence)
         
         # 获取公司名称和市场信息
         company_name = ticker
@@ -486,7 +545,8 @@ class TraderV2(TraderAgent):
             "currency_symbol": currency_symbol,
             # 投资计划（转换为字符串）
             "investment_plan": extract_content(investment_plan) if investment_plan else "",
-            # 🔑 可用的分析报告（不包括 risk_assessment）
+            "risk_assessment": extract_content(all_reports.get("risk_assessment") or state.get("risk_assessment")),
+            # 可用的分析报告
             "market_report": extract_content(all_reports.get("market_report", "")),
             "fundamentals_report": extract_content(all_reports.get("fundamentals_report", "")),
             "news_report": extract_content(all_reports.get("news_report", "")),
@@ -502,6 +562,10 @@ class TraderV2(TraderAgent):
             if key not in excluded_keys:
                 template_variables[f"report_{key}"] = extract_content(value)
         
+        risk_context = "\n\n## 上游风险审阅\n" + (
+            template_variables["risk_assessment"] or "未提供风险审阅结果，不能声称风险审阅已完成。"
+        )
+
         # 使用基类的通用方法获取用户提示词（参考 research_manager_v2）
         # 基类会自动从 state 中提取系统变量（如 current_price、industry 等）
         prompt = self._get_prompt_from_template(
@@ -517,7 +581,7 @@ class TraderV2(TraderAgent):
         if prompt:
             logger.info(f"✅ 从模板系统获取研究整合员 v2.0 用户提示词 (长度: {len(prompt)})")
             logger.info(f"📝 用户提示词前500字符:\n{prompt[:500]}...")
-            return prompt
+            return prompt + risk_context
         
         # 降级：使用默认用户提示词
         logger.warning("⚠️ 未从模板系统获取到用户提示词，使用默认提示词")
@@ -585,7 +649,7 @@ class TraderV2(TraderAgent):
 **免责声明**：
 本研究简报仅供信息参考，不构成投资建议或交易承诺。请结合自身情况独立判断。"""
         
-        return prompt
+        return prompt + risk_context
     
     def _get_company_name(self, ticker: str, market_info: dict) -> str:
         """获取公司名称"""

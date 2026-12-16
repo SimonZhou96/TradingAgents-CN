@@ -13,6 +13,7 @@ import logging
 import os
 import time
 import uuid
+from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -2553,7 +2554,7 @@ class WorkflowBuilder:
             # 浅拷贝 state 隔离并发读写
             with ThreadPoolExecutor(max_workers=len(participant_funcs)) as pool:
                 futures = {
-                    pid: pool.submit(fn, dict(state))
+                    pid: pool.submit(copy_context().run, fn, dict(state))
                     for pid, fn in participant_funcs
                 }
                 # 按参与顺序收集（保证 history 拼接顺序确定）

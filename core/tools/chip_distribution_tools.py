@@ -267,6 +267,9 @@ def get_chip_distribution_unified(ticker: str, trade_date: str) -> str:
     Returns:
         str: 筹码分布分析报告文本
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    if not StockUtils.is_china_stock(ticker):
+        return '筹码分布待核：当前工具仅覆盖A股，不对港美股调用A股筹码接口。'
     symbol = _normalize_ticker(ticker)
     t0 = time.time()
 

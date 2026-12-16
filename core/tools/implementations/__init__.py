@@ -6,6 +6,7 @@
 
 # 导入所有工具以触发自动注册
 from .market.stock_market_data import get_stock_market_data_unified
+from .market.futu_snapshot import get_futu_market_snapshot
 from .fundamentals.stock_fundamentals import get_stock_fundamentals_unified
 from .fundamentals.etf_fundamentals import get_etf_fundamentals
 from .fundamentals.financial_tools import (
@@ -195,6 +196,7 @@ from .fundamentals.cashflow_enhancement import (
 )
 
 __all__ = [
+    'get_futu_market_snapshot',
     'get_stock_market_data_unified',
     'get_stock_fundamentals_unified',
     'get_stock_news_unified',

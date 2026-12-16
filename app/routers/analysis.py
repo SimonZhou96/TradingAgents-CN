@@ -294,8 +294,14 @@ async def submit_single_analysis(
             (isinstance(engine_type, str) and engine_type.lower() == "v2") or
             (hasattr(engine_type, "value") and engine_type.value == "v2")
         )
-        
-        if is_v2_engine:
+
+        symbol = request.get_symbol()
+        sec_type = StockUtils.identify_security_type(symbol)
+        requested_market = getattr(request.parameters, "market_type", None)
+        is_etf = requested_market == "ETF" or sec_type == SecurityType.FUND
+        research_brief = not is_etf and request.uses_research_brief()
+
+        if is_v2_engine or research_brief:
             logger.info(f"✅ [引擎判断] 确认为 v2 引擎，使用统一任务服务")
             # v2 引擎：使用统一任务服务创建 UnifiedAnalysisTask
             from app.services.task_analysis_service import get_task_analysis_service
@@ -305,7 +311,6 @@ async def submit_single_analysis(
             task_service = get_task_analysis_service()
 
             # 准备任务参数 - 将 parameters 的内容展开到顶层
-            symbol = request.get_symbol()
 
             # 🔥 修复：根据股票代码自动识别市场类型
             market_type = get_market_type_from_symbol(symbol)
@@ -330,15 +335,18 @@ async def submit_single_analysis(
                 logger.info(f"📊 [单股分析] 使用用户指定的市场类型: {request.parameters.market_type}")
 
             # 🔥 ETF 路由：用户选择 ETF 或代码识别为 ETF 时，使用 ETF 分析流程
-            user_market = (request.parameters and getattr(request.parameters, 'market_type', None)) or market_type
-            sec_type = StockUtils.identify_security_type(symbol)
-            if user_market == "ETF" or sec_type == SecurityType.FUND:
+            if is_etf:
                 task_type = AnalysisTaskType.ETF_ANALYSIS
                 task_params["market_type"] = "cn"  # ETF 仍属 A 股市场
                 task_params["selected_analysts"] = ["etf", "market", "news"]  # ETF 流程固定分析师
                 logger.info(f"📊 [单股分析] {symbol} 识别为 ETF，使用 ETF 分析流程")
             else:
                 task_type = AnalysisTaskType.STOCK_ANALYSIS
+
+            task_params["research_brief"] = research_brief
+            if research_brief:
+                task_params["selected_analysts"] = ["market", "fundamentals", "news"]
+                task_params["research_depth"] = "快速"
 
             logger.info(f"📦 v2任务参数: {task_params}")
 
@@ -466,6 +474,31 @@ async def precheck_analysis(
                 "details": {"enabled_real_sources": []},
             }
 
+        # 港美股按需取数，不依赖 A 股基础信息表。
+        if symbol and get_market_type_from_symbol(symbol.strip()) in {"hk", "us"}:
+            from tradingagents.constants.data_sources import DATA_SOURCE_REGISTRY
+            market = get_market_type_from_symbol(symbol.strip())
+            category = "hk_stocks" if market == "hk" else "us_stocks"
+            applicable_sources = []
+            for ds in config.data_source_configs:
+                if not ds.enabled or ds.type in _CACHE_SOURCE_TYPES:
+                    continue
+                info = DATA_SOURCE_REGISTRY.get(ds.type)
+                categories = ds.market_categories or (info.supported_markets if info else [])
+                if category in categories:
+                    applicable_sources.append(ds.type)
+            if not applicable_sources:
+                return {
+                    "can_submit": False, "reason": "no_datasource",
+                    "message": "尚未配置该市场的可用数据源，请先完成数据源配置",
+                    "redirect": "/settings/config", "redirect_tab": "datasource",
+                }
+            return {
+                "can_submit": True, "reason": "on_demand",
+                "message": "该市场按需获取数据，实际可用性由分析流程校验",
+                "details": {"enabled_real_sources": applicable_sources, "market_type": market, "symbol": symbol},
+            }
+
         # ── 2. 检查基础数据同步 ──
         db = get_mongo_db()
         basics_count = await db["stock_basic_info"].count_documents({})
@@ -575,6 +608,7 @@ async def get_task_status_new(
 
             # 获取任务参数
             task_params = unified_task.get("task_params", {})
+            research_brief = task_params.get("research_brief") is True
             progress_pct = unified_task.get("progress", 0)
             start_time = unified_task.get("started_at")
             end_time = unified_task.get("completed_at")
@@ -643,13 +677,14 @@ async def get_task_status_new(
                     llm_provider = llm_model.split("-")[0] if llm_model else "dashscope"
 
                     # 使用 RedisProgressTracker 的内部方法计算基准时间（预估总时长）
-                    temp_tracker = RedisProgressTracker(
-                        task_id="temp",
-                        analysts=analysts,
-                        research_depth=research_depth,
-                        llm_provider=llm_provider
-                    )
-                    estimated_total_time = temp_tracker._get_base_total_time()
+                    if not research_brief:
+                        temp_tracker = RedisProgressTracker(
+                            task_id="temp",
+                            analysts=analysts,
+                            research_depth=research_depth,
+                            llm_provider=llm_provider
+                        )
+                        estimated_total_time = temp_tracker._get_base_total_time()
 
                     # 预计剩余 = 预估总时长 - 已用时间
                     remaining_time = max(0, estimated_total_time - elapsed_time)
@@ -673,7 +708,7 @@ async def get_task_status_new(
                     progress_key = RedisKeys.TASK_PROGRESS.format(task_id=task_id)
                     progress_data = await redis_service.get_json(progress_key)
 
-                    if progress_data and "steps" in progress_data:
+                    if not research_brief and progress_data and "steps" in progress_data:
                         steps_info = progress_data["steps"]
                         # 提取已完成的步骤名称
                         completed_steps = [
@@ -975,6 +1010,7 @@ async def get_task_result(
                     "stock_code": task_params.get("stock_code") or task_params.get("symbol"),
                     "analysis_date": task_params.get("analysis_date"),
                     "summary": result.get("summary", ""),
+                    "research_brief": task_params.get("research_brief") is True,
                     "recommendation": result.get("recommendation", ""),
                     "confidence_score": result.get("confidence_score", 0.0),
                     "risk_level": result.get("risk_level", "中等"),
@@ -1051,6 +1087,7 @@ async def get_task_result(
                     "tokens_used": mongo_result.get("tokens_used", 0),
                     "analysts": mongo_result.get("analysts", []),
                     "research_depth": mongo_result.get("research_depth", "快速"),
+                    "research_brief": mongo_result.get("research_brief") is True,
                     "reports": mongo_result.get("reports", {}),
                     "created_at": mongo_result.get("created_at"),
                     "updated_at": mongo_result.get("updated_at"),
@@ -1486,6 +1523,8 @@ async def get_task_result(
             # 🔥 关键修复：添加decision字段！
             "decision": safe_dict(result_data.get("decision"))
         }
+        if result_data.get("research_brief") is True:
+            final_result_data.update(research_brief=True, confidence_score=None, risk_level=None)
         
         # 🔥 可选字段：根据查询参数决定是否返回
         if include_state:

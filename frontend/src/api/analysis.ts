@@ -40,6 +40,7 @@ export interface SingleAnalysisRequest {
     engine?: AnalysisEngineType
     workflow_id?: string
     enable_trace?: boolean
+    research_brief?: boolean
   }
 }
 

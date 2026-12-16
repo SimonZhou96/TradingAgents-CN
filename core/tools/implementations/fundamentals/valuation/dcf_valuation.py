@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 from typing import Annotated, Optional
 
 import numpy as np
@@ -12,11 +13,85 @@ from core.tools.base import register_tool
 logger = logging.getLogger(__name__)
 
 
+def get_foreign_dcf_valuation(symbol, growth_rate=None, wacc=None, terminal_growth_rate=2.5,
+                              forecast_years=5, base_fcf=None, net_debt=None, total_shares=None,
+                              reporting_currency=None):
+    """港美股FCFF情景估值；来源缺失返回partial/pending，假设与事实分开。"""
+    from tradingagents.dataflows.providers.fundamentals import EastmoneyFundamentalsProvider
+    inputs = EastmoneyFundamentalsProvider().get_dcf_inputs(symbol)
+    warnings = list(inputs.get('warnings', []))
+    if 'industrial_company_model_not_applicable' in inputs.get('missing_inputs', []):
+        return {'status':'pending','symbol':symbol,'reason':'industrial_company_model_not_applicable'}
+    currency = reporting_currency or inputs.get('currency')
+    if reporting_currency and inputs.get('currency') and reporting_currency != inputs['currency']:
+        return {'status':'error','symbol':symbol,'message':'reporting_currency覆盖不能对报表金额执行隐式换汇。'}
+    fcf = base_fcf if base_fcf is not None else inputs.get('fcff')
+    debt = net_debt if net_debt is not None else inputs.get('net_debt')
+    shares = total_shares if total_shares is not None else inputs.get('total_shares')
+    values = [growth_rate, wacc, terminal_growth_rate, base_fcf, net_debt, total_shares]
+    if any(v is not None and (isinstance(v,bool) or not math.isfinite(float(v))) for v in values):
+        return {'status':'error','symbol':symbol,'message':'估值参数必须是有限数值。'}
+    if currency not in ('CNY','USD','HKD') or fcf is None:
+        return {'status':'pending','symbol':symbol,'reason':'valuation_inputs_unavailable',
+                'missing_inputs':inputs.get('missing_inputs',[]) + ([] if currency else ['reporting_currency']),
+                'data_quality':inputs}
+    if fcf <= 0:
+        return {'status':'pending','symbol':symbol,'reason':'nonpositive_fcff','base_fcff':fcf,
+                'message':'不以CFO或净利润替换非正FCFF。','data_quality':inputs}
+    tgr = terminal_growth_rate/100 if terminal_growth_rate>1 else terminal_growth_rate
+    discount = wacc if wacc is not None else .10
+    rates = []
+    rows = inputs.get('records', [])
+    for newer,older in zip(rows,rows[1:]):
+        if newer.get('revenue') and older.get('revenue') and older['revenue']>0 and int(newer['year'])-int(older['year'])==1:
+            rates.append(newer['revenue']/older['revenue']-1)
+    growth = growth_rate if growth_rate is not None else max(.03,min(.25, float(np.mean(rates)) if rates else .03))
+    if not (-1 < growth <= 1 and 0 < discount <= 1 and -1 < tgr < discount and 3 <= forecast_years <= 10):
+        return {'status':'error','symbol':symbol,'message':'要求增长率(-1,1]、折现率(0,1]、永续增长小于折现率、预测期3至10年。'}
+    if shares is not None and shares <= 0:
+        return {'status':'error','symbol':symbol,'message':'普通股数必须大于0。'}
+    if wacc is None: warnings.append('10%折现率为情景假设，不是实测市场WACC。')
+    warnings.append('永续增长率与预测增长为模型假设；每股估值为所列借款/现金/股本口径下的条件性估计。')
+    missing=[]
+    if debt is None: missing.append('net_debt')
+    if shares is None: missing.append('total_shares')
+    minority=inputs.get('minority_interest')
+    if minority is None:
+        minority=0
+        warnings.append('少数股权未取得，情景暂按0调整，不能视为已核对不存在。')
+    def scenario(g, d):
+        if d <= tgr or d <= 0:
+            return {'status':'invalid_discount_spread','enterprise_value':None,'equity_value':None,'per_share_value':None,'upside_pct':None}
+        flows=[fcf*(1+g)**year for year in range(1,int(forecast_years)+1)]
+        tv=flows[-1]*(1+tgr)/(d-tgr)
+        ev=sum(value/(1+d)**(i+1) for i,value in enumerate(flows))+tv/(1+d)**int(forecast_years)
+        eq=ev-debt-minority if debt is not None else None
+        return {'enterprise_value':ev,'equity_value':eq,'per_share_value':eq/shares if eq is not None and shares else None,
+                'upside_pct':None,'projected_fcff':flows,'terminal_value':tv}
+    base=scenario(growth,discount)
+    scenarios={'base':base,'bull':scenario(growth*1.3,discount*.7),'bear':scenario(growth*.7,discount*1.3)}
+    return {'status':'partial' if missing else 'estimated','symbol':symbol,'method':'two_stage_dcf','cashflow_basis':'FCFF',
+        'currency':currency,'amount_unit':'currency_unit','shares_unit':'shares',
+        'parameters':{'growth_rate':growth,'wacc':discount,'terminal_growth_rate':tgr,'forecast_years':int(forecast_years)},
+        'base_year':{'report_period':inputs.get('report_period'),'ann_date':inputs.get('ann_date'),'free_cashflow':fcf},
+        'valuation':{**base,'net_debt_adjustment':debt,'minority_interest_adjustment':minority,'total_shares':shares,
+                     'shares_date':inputs.get('shares_date'),'current_price':None},
+        'scenarios':scenarios,'sensitivity':{'wacc_range':[discount-.01,discount,discount+.01],
+            'growth_range':[growth-.01,growth,growth+.01],
+            'matrix':[[scenario(g,d)['per_share_value'] for g in [growth-.01,growth,growth+.01]] for d in [discount-.01,discount,discount+.01]]},
+        'missing_inputs':missing,'data_quality':{'base_fcf_source':'parameter_override_fcff' if base_fcf is not None else 'estimated_fcff_from_statements',
+            'growth_source':'parameter_override' if growth_rate is not None else 'consecutive_revenue_mean_clamped' if rates else 'scenario_assumption_3pct',
+            'wacc_source':'parameter_override' if wacc is not None else 'scenario_assumption_10pct',
+            'net_debt_source':'parameter_override' if net_debt is not None else 'identified_short_long_borrowings_less_cash',
+            'shares_source':'parameter_override' if total_shares is not None else 'eastmoney_issued_shares',
+            'years_available':len(rows),'components':inputs.get('components'), 'warnings':warnings}}
+
+
 @tool
 @register_tool(
     tool_id="get_dcf_valuation",
     name="DCF 两阶段估值",
-    description="基于两阶段 DCF 模型对 A 股绝对估值，返回内在价值、安全边际、各阶段现金流、WACC、终值等结构化结果，适用于成熟企业",
+    description="基于两阶段 DCF 模型对 A/港/美股进行情景估值，返回内在价值、安全边际、各阶段现金流、WACC、终值等结构化结果，适用于成熟企业",
     category="fundamentals",
     is_online=False,
     auto_register=True,
@@ -32,12 +107,15 @@ logger = logging.getLogger(__name__)
     related_tools=["get_wacc_calculation", "get_dcf_three_stage_valuation", "get_fcff_fcfe_calculation", "get_capm_cost_of_equity"],
 )
 def get_dcf_valuation(
-    symbol: Annotated[str, "A 股股票代码，如 600519"],
+    symbol: Annotated[str, "A/港/美股代码，如600519、01810、AAPL"],
     growth_rate: Annotated[Optional[float], "预测期年化增长率，默认 None 由历史数据自动估算"] = None,
     wacc: Annotated[Optional[float], "折现率（加权平均资本成本），默认 None 自动计算"] = None,
     terminal_growth_rate: Annotated[float, "永续增长率，默认 2.5%"] = 2.5,
     forecast_years: Annotated[int, "预测期年数，默认 5"] = 5,
-    base_fcf: Annotated[Optional[float], "基期自由现金流覆盖值，默认 None 使用最新年报数据"] = None,
+    base_fcf: Annotated[Optional[float], "基期现金流覆盖值；港美股须为财报原币种原单位的FCFF，默认按报表估计"] = None,
+    net_debt: Annotated[Optional[float], "港美股净债务覆盖值，财报原币种原单位"] = None,
+    total_shares: Annotated[Optional[float], "港美股已发行普通股数覆盖值，单位股"] = None,
+    reporting_currency: Annotated[Optional[str], "港美股金额币种CNY/USD/HKD，不执行换汇"] = None,
 ) -> str:
     """DCF 两阶段估值模型
 
@@ -92,6 +170,15 @@ def get_dcf_valuation(
 
         异常时返回 dict：{"status": "error", "message": ...}
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    if not StockUtils.is_china_stock(symbol):
+        try:
+            return json.dumps(get_foreign_dcf_valuation(symbol, growth_rate, wacc, terminal_growth_rate,
+                forecast_years, base_fcf, net_debt, total_shares, reporting_currency), ensure_ascii=False, default=str, allow_nan=False)
+        except Exception as exc:
+            logger.warning('港美股DCF数据暂不可用: %s', type(exc).__name__)
+            return json.dumps({'status':'pending','symbol':symbol,'reason':'valuation_inputs_unavailable',
+                               'message':'数据查询或估值输入校验失败，其他分析继续。'},ensure_ascii=False)
     try:
         from core.skill_runtime.standard_financial_apis import get_historical_financial_annual_series
 

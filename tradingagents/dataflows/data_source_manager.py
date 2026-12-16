@@ -40,6 +40,7 @@ class ChinaDataSource(Enum):
 
 
 class USDataSource(Enum):
+    AKSHARE = "akshare"
     """
     美股数据源枚举
 
@@ -47,6 +48,7 @@ class USDataSource(Enum):
     值使用统一的数据源编码
     """
     MONGODB = DataSourceCode.MONGODB  # MongoDB数据库缓存（最高优先级）
+    FUTU = DataSourceCode.FUTU
     YFINANCE = DataSourceCode.YFINANCE  # Yahoo Finance（免费，股票价格和技术指标）
     ALPHA_VANTAGE = DataSourceCode.ALPHA_VANTAGE  # Alpha Vantage（基本面和新闻）
     FINNHUB = DataSourceCode.FINNHUB  # Finnhub（备用数据源）
@@ -2722,6 +2724,20 @@ class USDataSourceManager:
         Returns:
             按优先级排序的数据源列表（不包含MongoDB）
         """
+        from .providers.futu import get_futu_config
+        futu_config = get_futu_config('US')
+        enabled_codes = self._get_enabled_sources_from_db()
+        sources = [source for source in self.available_sources if source not in (USDataSource.FUTU, USDataSource.AKSHARE) and source.value in enabled_codes]
+        if 'akshare' in enabled_codes:
+            try:
+                import akshare
+                sources.append(USDataSource.AKSHARE)
+            except ImportError:
+                pass
+        if futu_config is not None:
+            sources.append(USDataSource.FUTU)
+        self.available_sources = sources
+
         try:
             # 从数据库读取数据源配置
             from app.core.database import get_mongo_db_sync
@@ -2739,10 +2755,16 @@ class USDataSourceManager:
                 # 🔥 数据源名称映射（数据库名称 → USDataSource 枚举）
                 source_mapping = {
                     'yfinance': USDataSource.YFINANCE,
+                    'akshare': USDataSource.AKSHARE,
                     'yahoo_finance': USDataSource.YFINANCE,  # 别名
+                    'yahoo finance': USDataSource.YFINANCE,
+                    'alpha vantage': USDataSource.ALPHA_VANTAGE,
                     'alpha_vantage': USDataSource.ALPHA_VANTAGE,
                     'finnhub': USDataSource.FINNHUB,
+                    'futu': USDataSource.FUTU,
                 }
+                if futu_config:
+                    source_mapping[futu_config.get('name', 'futu').lower()] = USDataSource.FUTU
 
                 result = []
                 mcp_names = []
@@ -2756,7 +2778,7 @@ class USDataSourceManager:
                     if ds_name.lower() in source_mapping:
                         source = source_mapping[ds_name.lower()]
                         # 排除 MongoDB（MongoDB 是最高优先级，不参与降级）
-                        if source != USDataSource.MONGODB and source in self.available_sources:
+                        if source != USDataSource.MONGODB and source in self.available_sources and source not in result:
                             result.append(source)
 
                 if mcp_names:
@@ -2765,6 +2787,8 @@ class USDataSourceManager:
                     )
 
                 if result:
+                    if USDataSource.FUTU in self.available_sources and USDataSource.FUTU not in result:
+                        result.append(USDataSource.FUTU)
                     logger.info(f"✅ [美股数据源优先级] 从数据库读取: {[s.value for s in result]}")
                     return result
 
@@ -2776,8 +2800,10 @@ class USDataSourceManager:
         # 默认顺序：yfinance > Alpha Vantage > Finnhub
         default_order = [
             USDataSource.YFINANCE,
+            USDataSource.AKSHARE,
             USDataSource.ALPHA_VANTAGE,
             USDataSource.FINNHUB,
+            USDataSource.FUTU,
         ]
         # 只返回可用的数据源
         return [s for s in default_order if s in self.available_sources]
@@ -2816,6 +2842,17 @@ class USDataSourceManager:
         # 从数据库读取启用的数据源列表和配置
         enabled_sources_in_db = self._get_enabled_sources_from_db()
         datasource_configs = self._get_datasource_configs_from_db()
+
+        from .providers.futu import get_futu_config
+        if get_futu_config('US') is not None:
+            available.append(USDataSource.FUTU)
+
+        if 'akshare' in enabled_sources_in_db:
+            try:
+                import akshare
+                available.append(USDataSource.AKSHARE)
+            except ImportError:
+                logger.warning("AKShare美股源不可用：缺少依赖")
 
         # 检查 yfinance
         if 'yfinance' in enabled_sources_in_db:
@@ -2878,15 +2915,33 @@ class USDataSourceManager:
             name_mapping = {
                 'alpha vantage': 'alpha_vantage',
                 'yahoo finance': 'yfinance',
+                'yahoo_finance': 'yfinance',
+                'akshare': 'akshare',
                 'finnhub': 'finnhub',
             }
+
+            config = db.system_configs.find_one({'is_active': True}, sort=[('version', -1)])
+            configured = (config or {}).get('data_source_configs', [])
+            active = {}
+            for item in configured:
+                categories = item.get('market_categories') or []
+                if not item.get('enabled', True) or (categories and 'us_stocks' not in categories and '美股' not in categories):
+                    continue
+                code = name_mapping.get(str(item.get('type', '')).lower(), str(item.get('type', '')).lower())
+                active[str(item.get('name', '')).lower()] = code
+                active.setdefault(code, code)
 
             result = []
             for g in groupings:
                 db_name = g.get('data_source_name', '').lower()
                 # 使用映射表转换名称
                 code_name = name_mapping.get(db_name, db_name)
-                result.append(code_name)
+                if config is not None:
+                    code_name = active.get(db_name) or active.get(code_name)
+                    if not code_name:
+                        continue
+                if code_name not in result:
+                    result.append(code_name)
                 logger.debug(f"🔄 数据源名称映射: '{db_name}' → '{code_name}'")
 
             return result

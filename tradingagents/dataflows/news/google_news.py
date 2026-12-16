@@ -2,6 +2,7 @@ import json
 import requests
 from bs4 import BeautifulSoup
 from datetime import datetime
+from urllib.parse import quote
 import time
 import random
 import os
@@ -41,7 +42,7 @@ def make_request(url, headers):
     return response
 
 
-def getNewsData(query, start_date, end_date):
+def getNewsData(query, start_date, end_date, strict=False, max_pages=3, diagnostics=None):
     """
     Scrape Google News search results for a given query and date range.
     query: str - search query
@@ -65,20 +66,28 @@ def getNewsData(query, start_date, end_date):
 
     news_results = []
     page = 0
-    while True:
+    while not strict or page < max(1, min(int(max_pages), 3)):
         offset = page * 10
+        encoded_query = quote(query, safe="+") if strict else query
         url = (
-            f"https://www.google.com/search?q={query}"
+            f"https://www.google.com/search?q={encoded_query}"
             f"&tbs=cdr:1,cd_min:{start_date},cd_max:{end_date}"
             f"&tbm=nws&start={offset}"
         )
 
         try:
-            response = make_request(url, headers)
+            response = requests.get(url, headers=headers, timeout=(5, 10)) if strict else make_request(url, headers)
+            if strict:
+                response.raise_for_status()
+                if any(marker in response.text.lower() for marker in ('/sorry/', 'unusual traffic', 'g-recaptcha')):
+                    raise ValueError('Google verification page')
             soup = BeautifulSoup(response.content, "html.parser")
             results_on_page = soup.select("div.SoaBEf")
 
             if not results_on_page:
+                if strict and not news_results and not any(marker in response.text.lower() for marker in (
+                    'did not match any', 'no results found', '找不到', '没有找到', '未找到')):
+                    raise ValueError('Unrecognized news page structure')
                 break  # No more results found
 
             for el in results_on_page:
@@ -102,6 +111,9 @@ def getNewsData(query, start_date, end_date):
                     # If one of the fields is not found, skip this result
                     continue
 
+            if strict and results_on_page and not news_results:
+                raise ValueError('News items could not be parsed')
+
             # Update the progress bar with the current count of results scraped
 
             # Check for the "Next" link (pagination)
@@ -112,6 +124,12 @@ def getNewsData(query, start_date, end_date):
             page += 1
 
         except requests.exceptions.Timeout as e:
+            if strict:
+                if diagnostics is not None:
+                    diagnostics.update(status='partial' if news_results else 'request_failed', error=type(e).__name__)
+                if not news_results:
+                    raise
+                break
             logger.error(f"连接超时: {e}")
             # 不立即中断，记录错误后继续尝试下一页
             page += 1
@@ -120,6 +138,12 @@ def getNewsData(query, start_date, end_date):
                 break
             continue
         except requests.exceptions.ConnectionError as e:
+            if strict:
+                if diagnostics is not None:
+                    diagnostics.update(status='partial' if news_results else 'request_failed', error=type(e).__name__)
+                if not news_results:
+                    raise
+                break
             logger.error(f"连接错误: {e}")
             # 不立即中断，记录错误后继续尝试下一页
             page += 1
@@ -128,6 +152,12 @@ def getNewsData(query, start_date, end_date):
                 break
             continue
         except Exception as e:
+            if strict:
+                if diagnostics is not None:
+                    diagnostics.update(status='partial' if news_results else 'request_failed', error=type(e).__name__)
+                if not news_results:
+                    raise
+                break
             logger.error(f"获取Google新闻失败: {e}")
             break
 

@@ -389,6 +389,8 @@ def get_stock_market_data_unified(
             try:
                 from tradingagents.dataflows.interface import get_hk_stock_data_unified
                 hk_data = get_hk_stock_data_unified(ticker, start_date, end_date)
+                if not hk_data or str(hk_data).lstrip().startswith('❌'):
+                    hk_data = '[MARKET_DATA_UNAVAILABLE] ' + str(hk_data or '未返回港股行情')
 
                 # 🔍 调试：打印返回数据的前500字符
                 logger.info(f"🔍 [市场工具调试] 港股数据返回长度: {len(hk_data)}")
@@ -406,9 +408,11 @@ def get_stock_market_data_unified(
             try:
                 from tradingagents.dataflows.providers.us.optimized import get_us_stock_data_cached
                 us_data = get_us_stock_data_cached(ticker, start_date, end_date)
+                if not us_data or '❌' in us_data or '[MARKET_DATA_UNAVAILABLE]' in us_data:
+                    us_data = '[MARKET_DATA_UNAVAILABLE] ' + str(us_data or '未返回美股行情')
                 result_data.append(f"## 美股市场数据\n{us_data}")
             except Exception as e:
-                result_data.append(f"## 美股市场数据\n获取失败: {e}")
+                result_data.append(f"## 美股市场数据\n[MARKET_DATA_UNAVAILABLE] 获取失败: {type(e).__name__}")
 
         # 组合所有数据
         combined_result = f"""# {ticker} 市场数据分析

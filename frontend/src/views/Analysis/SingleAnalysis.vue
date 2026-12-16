@@ -53,7 +53,7 @@
                     <el-form-item :label="analysisForm.market === 'ETF' ? 'ETF代码' : '股票代码'" required>
                       <el-input
                         v-model="analysisForm.stockCode"
-                        placeholder="如：000001、512400(ETF)"
+                        placeholder="如：000001、512400、00700、AAPL"
                         clearable
                         size="large"
                         class="stock-input"
@@ -88,6 +88,8 @@
                           <span>🇨🇳 A股市场</span>
                           <span style="color: #909399; font-size: 12px; margin-left: 8px;">（6位数字）</span>
                         </el-option>
+                        <el-option label="🇭🇰 港股市场" value="港股" />
+                        <el-option label="🇺🇸 美股市场" value="美股" />
                         <el-option label="📈 ETF 基金" value="ETF">
                           <span>📈 ETF 基金</span>
                           <span style="color: #909399; font-size: 12px; margin-left: 8px;">（510050、159919 等）</span>
@@ -122,8 +124,16 @@
                 </el-form-item>
               </div>
 
+              <el-form-item v-if="analysisForm.market !== 'ETF'" label="简报模式">
+                <el-switch
+                  v-model="analysisForm.researchBrief"
+                  aria-label="简报模式"
+                  :disabled="submitting || analysisStatus === 'running'"
+                />
+              </el-form-item>
+
               <!-- 分析深度 -->
-              <div class="form-section">
+              <div v-show="!isResearchBrief" class="form-section">
                 <h4 class="section-title">🎯 分析深度</h4>
                 <div class="depth-selector">
                   <div
@@ -144,7 +154,7 @@
               </div>
 
               <!-- 分析师团队 -->
-              <div class="form-section">
+              <div v-show="!isResearchBrief" class="form-section">
                 <h4 class="section-title">👥 分析师团队</h4>
                 <div class="analysts-grid">
                   <div
@@ -207,7 +217,7 @@
                     style="width: 280px; height: 56px; font-size: 18px; font-weight: 700; border-radius: 16px;"
                   >
                     <el-icon><TrendCharts /></el-icon>
-                    开始智能分析
+                    {{ isResearchBrief ? '生成研究简报' : '开始智能分析' }}
                   </el-button>
 
                   <el-button
@@ -307,11 +317,11 @@
                           <div class="stat-label">已用时间</div>
                           <div class="stat-value">{{ formatTime(progressInfo.elapsedTime) }}</div>
                         </div>
-                        <div class="stat-item">
+                        <div v-show="!isResearchBrief" class="stat-item">
                           <div class="stat-label">预计剩余</div>
                           <div class="stat-value">{{ formatTime(progressInfo.remainingTime) }}</div>
                         </div>
-                        <div class="stat-item">
+                        <div v-show="!isResearchBrief" class="stat-item">
                           <div class="stat-label">预计总时长</div>
                           <div class="stat-value">{{ formatTime(progressInfo.totalTime) }}</div>
                         </div>
@@ -445,8 +455,8 @@
 
                   <div class="model-item">
                     <div class="model-label">
-                      <span>深度决策模型</span>
-                      <el-tooltip content="用于研究整合员综合决策、风险评估师最终评估" placement="top">
+                      <span>{{ isResearchBrief ? '研究简报模型' : '深度决策模型' }}</span>
+                      <el-tooltip :content="isResearchBrief ? '根据行情、基本面和新闻整理简报' : '用于研究整合员综合决策、风险评估师最终评估'" placement="top">
                         <el-icon class="help-icon"><InfoFilled /></el-icon>
                       </el-tooltip>
                     </div>
@@ -456,7 +466,7 @@
 
                 <!-- 🆕 模型推荐提示 -->
                 <el-alert
-                  v-if="modelRecommendation"
+                  v-if="modelRecommendation && !isResearchBrief"
                   :title="modelRecommendation.title"
                   :type="modelRecommendation.type"
                   :closable="false"
@@ -482,7 +492,7 @@
               </div>
 
               <!--  流程选择器 -->
-              <div class="config-section" v-if="workflowsSorted.length > 0">
+              <div class="config-section" v-if="workflowsSorted.length > 0" v-show="!isResearchBrief">
                 <h4 class="config-title">📋 分析流程</h4>
                 <el-select
                   :key="`workflow-select-${analysisForm.market}`"
@@ -608,7 +618,7 @@
 
                 <!-- 分析概览 -->
                 <div v-if="overviewBriefContent" class="overview-section">
-                  <h4>📊 分析概览</h4>
+                  <h4>{{ analysisResults.research_brief ? '研究简报' : '📊 分析概览' }}</h4>
                   <div class="overview-card">
                     <div class="overview-summary">
                       <div class="markdown-content" v-html="renderMarkdown(overviewBriefContent)"></div>
@@ -866,7 +876,7 @@ marked.setOptions({
 })
 
 // 市场类型定义
-type MarketType = 'A股' | 'ETF'
+type MarketType = 'A股' | 'ETF' | '港股' | '美股'
 
 // 分析引擎类型
 type AnalysisEngineType = 'legacy' | 'v2'
@@ -879,6 +889,7 @@ interface AnalysisForm {
   analysisDate: Date
   researchDepth: number
   selectedAnalysts: string[]
+  researchBrief: boolean
   includeSentiment: boolean
   includeRisk: boolean
   language: 'zh-CN' | 'en-US'
@@ -1023,8 +1034,11 @@ const analysisForm = reactive<AnalysisForm>({
   includeRisk: true,
   language: 'zh-CN',
   engine: 'v2',  // 固定使用 v2.0 引擎
+  researchBrief: true,
   enableTrace: false  // 执行轨迹：默认关闭，排查问题时可开启
 })
+
+const isResearchBrief = computed(() => analysisForm.market !== 'ETF' && analysisForm.researchBrief)
 
 // 监听市场类型变化，自动切换到对应类型的默认流程
 watch(
@@ -1197,9 +1211,9 @@ const validateStockCodeInput = () => {
     stockCodeHelp.value = `✓ ${validation.market}代码格式正确`
 
     // 自动更新市场类型（如果识别出的市场与当前选择不同）
-    // V3.0 聚焦 A 股，港美股已暂停
+    // 根据验证结果同步市场类型
     if (validation.market && validation.market !== analysisForm.market) {
-      const validMarkets: MarketType[] = ['A股', 'ETF']
+      const validMarkets: MarketType[] = ['A股', 'ETF', '港股', '美股']
       if ((validMarkets as string[]).includes(validation.market)) {
         analysisForm.market = validation.market as MarketType
         onMarketChange()  // 同步更新分析师选择（如 ETF 固定分析师）
@@ -1275,6 +1289,8 @@ const handleValidateData = async () => {
   // 确定市场类型（用于API调用）
   const marketTypeMap: Record<string, string> = {
     'A股': 'cn',
+    '港股': 'hk',
+    '美股': 'us',
     'ETF': 'cn'  // ETF 为 A 股场内基金
   }
   const marketType = marketTypeMap[analysisForm.market] || 'cn'
@@ -1555,7 +1571,7 @@ const submitAnalysis = async () => {
   analysisForm.symbol = validation.normalizedCode || stockCode.toUpperCase()
   await fetchFactorPreview(analysisForm.symbol)
 
-  if (analysisForm.selectedAnalysts.length === 0) {
+  if (!isResearchBrief.value && analysisForm.selectedAnalysts.length === 0) {
     ElMessage.warning('请至少选择一个分析师')
     return
   }
@@ -1612,15 +1628,16 @@ const submitAnalysis = async () => {
       parameters: {
         market_type: analysisForm.market,
         analysis_date: analysisDate.toISOString().split('T')[0],
-        research_depth: getDepthDescription(analysisForm.researchDepth),
-        selected_analysts: convertAnalystNamesToIds(analysisForm.selectedAnalysts),
+        research_brief: isResearchBrief.value,
+        research_depth: isResearchBrief.value ? '快速' : getDepthDescription(analysisForm.researchDepth),
+        selected_analysts: isResearchBrief.value ? ['market', 'fundamentals', 'news'] : convertAnalystNamesToIds(analysisForm.selectedAnalysts),
         include_sentiment: analysisForm.includeSentiment,
         include_risk: analysisForm.includeRisk,
         language: analysisForm.language,
         quick_analysis_model: modelSettings.value.quickAnalysisModel,
         deep_analysis_model: modelSettings.value.deepAnalysisModel,
         engine: 'v2',  // 🔥 固定使用 v2.0 引擎（旧版引擎已隐藏）
-        workflow_id: selectedWorkflowId.value,
+        workflow_id: isResearchBrief.value ? undefined : selectedWorkflowId.value,
         enable_trace: analysisForm.enableTrace  // 执行轨迹开关
       }
     }
@@ -2188,7 +2205,7 @@ const getAnalysisReports = (data: any) => {
   const addedKeys = new Set<string>()
 
   const pushReport = (key: string, title: string, content: any) => {
-    if (!content || addedKeys.has(key)) {
+    if (!content || addedKeys.has(key) || (data.research_brief && key === 'trader_investment_plan')) {
       return
     }
     addedKeys.add(key)

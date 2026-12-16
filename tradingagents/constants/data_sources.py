@@ -45,6 +45,7 @@ class DataSourceCode(str, Enum):
     # ==================== 专业数据源 ====================
     WIND = "wind"        # Wind 万得 - 专业金融终端
     CHOICE = "choice"    # 东方财富 Choice - 专业金融数据
+    FUTU = "futu"  # Futu OpenD optional quote source
     QMT = "qmt"          # 迅投 QMT - 券商量化终端（需 QMT 运行）
     
     # ==================== 其他数据源 ====================
@@ -76,6 +77,18 @@ class DataSourceInfo:
 
 # ==================== 数据源注册表 ====================
 DATA_SOURCE_REGISTRY: Dict[str, DataSourceInfo] = {
+    DataSourceCode.FUTU: DataSourceInfo(
+        code=DataSourceCode.FUTU,
+        name="Futu OpenD",
+        display_name="Futu OpenD",
+        provider="Futu",
+        description="可选港美股行情源，需要已登录的 OpenD 及对应行情权限",
+        supported_markets=["hk_stocks", "us_stocks"],
+        requires_api_key=False,
+        is_free=False,
+        documentation_url="https://openapi.futunn.com/futu-api-doc/",
+        features=["历史日线", "行情快照", "技术指标"],
+    ),
     # MongoDB 缓存
     DataSourceCode.MONGODB: DataSourceInfo(
         code=DataSourceCode.MONGODB,
@@ -110,8 +123,8 @@ DATA_SOURCE_REGISTRY: Dict[str, DataSourceInfo] = {
         name="AKShare",
         display_name="AKShare",
         provider="AKFamily",
-        description="开源的金融数据接口，支持A股和港股，完全免费",
-        supported_markets=["a_shares", "hk_stocks"],
+        description="开源金融数据接口，支持A股、港股及新浪美股历史日线",
+        supported_markets=["a_shares", "hk_stocks", "us_stocks"],
         requires_api_key=False,
         is_free=True,
         official_website="https://akshare.akfamily.xyz",

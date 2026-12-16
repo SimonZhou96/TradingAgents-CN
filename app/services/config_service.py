@@ -2028,6 +2028,18 @@ class ConfigService:
                         "details": None
                     }
 
+            elif ds_type == "futu":
+                import asyncio
+                from tradingagents.dataflows.providers.futu import query
+
+                result = await asyncio.to_thread(query, ds_config.model_dump(), 'status')
+                return {
+                    "success": True,
+                    "message": "OpenD 行情登录正常",
+                    "response_time": time.time() - start_time,
+                    "details": result,
+                }
+
             elif ds_type == "qmt":
                 original_env: Dict[str, Optional[str]] = {}
                 temp_env = {

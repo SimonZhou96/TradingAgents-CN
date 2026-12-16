@@ -326,6 +326,16 @@ def _is_placeholder_company_name(company_name: str, symbol: str) -> bool:
 
 def _get_company_name(symbol: str) -> Optional[str]:
     """获取股票代码对应的公司名称。"""
+    from tradingagents.utils.stock_utils import StockUtils
+    market = StockUtils.get_market_info(symbol)
+    if market.get('is_hk') or market.get('is_us'):
+        try:
+            from core.skill_runtime.standard_financial_apis import get_security_master
+            info = get_security_master(symbol)
+            name = info.get('name')
+            return str(name) if name and info.get('status') == 'success' else None
+        except Exception:
+            return None
     try:
         from tradingagents.dataflows.data_source_manager import get_china_stock_info_unified
 
@@ -1024,18 +1034,26 @@ def _fetch_google_news_candidates(
     start_date_str: str,
     end_date_str: str,
     limit: int = 20,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """从 Google News 抓取结构化候选新闻。"""
     try:
         from tradingagents.dataflows.news.google_news import getNewsData
     except Exception as exc:
         logger.warning(f"⚠️ [统一新闻工具] 初始化 Google 新闻抓取失败: {exc}")
+        if diagnostics is not None:
+            diagnostics.update(status="request_failed", error=type(exc).__name__)
         return []
 
     try:
-        raw_results = getNewsData(query.replace(" ", "+"), start_date_str, end_date_str)
+        raw_results = getNewsData(query.replace(" ", "+"), start_date_str, end_date_str,
+                                  strict=True, diagnostics=diagnostics) if diagnostics is not None else getNewsData(query.replace(" ", "+"), start_date_str, end_date_str)
+        if diagnostics is not None and diagnostics.get('status') != 'partial':
+            diagnostics['status'] = 'ok' if raw_results else 'empty'
     except Exception as exc:
         logger.warning(f"⚠️ [统一新闻工具] Google 新闻抓取失败: {exc}")
+        if diagnostics is not None:
+            diagnostics.update(status="request_failed", error=type(exc).__name__)
         return []
 
     news_items = []
@@ -1491,14 +1509,25 @@ def _build_a_share_news_bundle(ticker: str, curr_date: str, limit: int = 20) -> 
 
 def _build_hk_news_bundle(ticker: str, curr_date: str, limit: int = 20) -> Dict[str, Any]:
     """构建港股新闻标题/明细候选集。"""
+    company_name = _get_company_name(ticker)
+    diagnostic = {}
     _, _, start_date_str, end_date_str = _build_a_share_news_window(curr_date)
-    google_candidates = _fetch_google_news_candidates(
-        query=f"{ticker} 港股",
-        start_date_str=start_date_str,
-        end_date_str=end_date_str,
-        limit=max(limit * 3, 30),
-    )
-    merged_candidates = _merge_news_items_by_title(google_candidates, limit=max(limit * 3, 30))
+    from tradingagents.dataflows.interface import _get_enabled_hk_data_sources
+    primary = {'status': 'unconfigured', 'items': []}
+    if 'akshare' in _get_enabled_hk_data_sources():
+        try:
+            from tradingagents.dataflows.providers.hk.improved_hk import get_improved_hk_provider
+            primary = get_improved_hk_provider().get_company_news(ticker, start_date_str, end_date_str, limit=max(limit * 3, 30))
+        except Exception as exc:
+            primary = {'status': 'request_failed', 'items': [], 'error': type(exc).__name__}
+    google_candidates = []
+    diagnostic['status'] = 'not_requested'
+    if not primary.get('items'):
+        google_candidates = _fetch_google_news_candidates(
+            query=f"{ticker} {company_name or ''} 港股", diagnostics=diagnostic,
+            start_date_str=start_date_str, end_date_str=end_date_str, limit=max(limit * 3, 30),
+        )
+    merged_candidates = _merge_news_items_by_title(primary.get('items', []) + google_candidates, limit=max(limit * 3, 30))
     annotated_items = _annotate_headline_items(merged_candidates, limit=limit)
 
     return {
@@ -1507,14 +1536,17 @@ def _build_hk_news_bundle(ticker: str, curr_date: str, limit: int = 20) -> Dict[
         "analysis_date": curr_date,
         "start_date": start_date_str,
         "end_date": end_date_str,
-        "company_name": ticker,
+        "company_name": company_name or ticker,
+        "source_status": {"akshare": primary.get("status"), "google": diagnostic},
         "items": annotated_items,
-        "footer_note": "---\n*港股标题候选当前来自 Google News 检索；若工具未提供更长正文，明细仅包含摘要与链接。*",
+        "footer_note": "---\n*港股新闻优先使用东方财富关键词检索，必要时降级Google；内容为供应商新闻摘要与链接。*" + f"\n东方财富状态：{primary.get('status')}；Google状态：{diagnostic.get('status')}。请求失败不代表没有新闻。",
     }
 
 
 def _build_us_news_bundle(ticker: str, curr_date: str, limit: int = 20) -> Dict[str, Any]:
     """构建美股新闻标题/明细候选集。"""
+    company_name = _get_company_name(ticker)
+    diagnostic = {}
     _, _, start_date_str, end_date_str = _build_a_share_news_window(curr_date)
     finnhub_candidates = _fetch_finnhub_news_candidates(
         ticker=ticker,
@@ -1526,7 +1558,8 @@ def _build_us_news_bundle(ticker: str, curr_date: str, limit: int = 20) -> Dict[
         news_item.setdefault("relevance_score", max(40, 100 - index))
 
     google_candidates = _fetch_google_news_candidates(
-        query=f"{ticker} stock news",
+        query=f"{ticker} {company_name or ''} stock news",
+        diagnostics=diagnostic,
         start_date_str=start_date_str,
         end_date_str=end_date_str,
         limit=max(limit * 2, 20),
@@ -1546,9 +1579,10 @@ def _build_us_news_bundle(ticker: str, curr_date: str, limit: int = 20) -> Dict[
         "analysis_date": curr_date,
         "start_date": start_date_str,
         "end_date": end_date_str,
-        "company_name": ticker,
+        "company_name": company_name or ticker,
+        "source_status": {"google": diagnostic},
         "items": annotated_items,
-        "footer_note": "---\n*美股标题候选优先使用 Finnhub 缓存和 Google News 检索；若工具未提供更长正文，明细仅包含摘要与链接。*",
+        "footer_note": "---\n*美股标题候选优先使用 Finnhub 缓存和 Google News 检索；若工具未提供更长正文，明细仅包含摘要与链接。*" + f"\nGoogle检索状态：{diagnostic.get('status', 'unknown')}；请求失败不代表没有新闻。",
     }
 
 
@@ -1640,7 +1674,8 @@ def get_stock_news_headlines_unified(
                 f"**股票类型**: {bundle.get('market_name')}\n"
                 f"**分析日期**: {bundle.get('analysis_date')}\n"
                 f"**新闻时间范围**: {bundle.get('start_date')} 至 {bundle.get('end_date')}\n\n"
-                "## 新闻标题候选\n当前未获取到可用新闻标题。"
+                "## 新闻标题候选\n当前未获取到可用新闻标题。\n"
+                + str(bundle.get("footer_note") or "")
             )
 
         result_parts = [
@@ -1799,6 +1834,9 @@ def get_stock_news_unified(
         is_hk = market_info["is_hk"]
         is_us = market_info["is_us"]
 
+        if is_hk or is_us:
+            return get_stock_news_headlines_unified.invoke({'ticker': ticker, 'curr_date': curr_date, 'limit': 20})
+
         logger.info(f"📰 [统一新闻工具] 股票类型: {market_info['market_name']}")
 
         curr_date_clean = _normalize_analysis_date(curr_date)
@@ -1896,69 +1934,6 @@ def get_stock_news_unified(
                     result_data.append(_format_news_section(live_news, live_section_title, live_note))
                 else:
                     result_data.append("## A股新闻\n未获取到符合分析日期窗口的新闻数据。")
-
-        elif is_hk:
-            # 港股：使用Google新闻
-            logger.info(f"🇭🇰 [统一新闻工具] 处理港股新闻...")
-
-            try:
-                search_query = f"{ticker} 港股"
-
-                from tradingagents.dataflows.interface import get_google_news
-                from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(get_google_news, search_query, curr_date_clean)
-                    try:
-                        news_data = future.result(timeout=30.0)  # 最多等待30秒
-                        if news_data:
-                            result_data.append(f"## Google新闻\n{news_data}")
-                            logger.info(f"✅ 成功获取Google新闻")
-                        else:
-                            logger.warning(f"⚠️ Google新闻返回空结果")
-                    except FutureTimeoutError:
-                        logger.warning(f"⚠️ Google新闻获取超时（30秒），跳过Google新闻以避免阻塞流程")
-                    except Exception as e:
-                        logger.error(f"❌ Google新闻获取失败: {e}")
-            except Exception as google_e:
-                logger.error(f"❌ Google新闻获取异常: {google_e}")
-
-        elif is_us:
-            # 美股：使用Finnhub新闻和Google新闻
-            logger.info(f"🇺🇸 [统一新闻工具] 处理美股新闻...")
-
-            # 1. 获取Finnhub新闻
-            try:
-                from tradingagents.dataflows.interface import get_finnhub_news
-                news_data = get_finnhub_news(ticker, start_date_str, end_date_str)
-                if news_data:
-                    result_data.append(f"## 美股新闻\n{news_data}")
-            except Exception as e:
-                logger.error(f"❌ Finnhub新闻获取失败: {e}")
-                result_data.append(f"## 美股新闻\n获取失败: {e}")
-
-            # 2. 获取Google新闻作为补充（带超时保护，避免阻塞整个流程）
-            try:
-                search_query = f"{ticker} stock news"
-
-                from tradingagents.dataflows.interface import get_google_news
-                from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(get_google_news, search_query, curr_date_clean)
-                    try:
-                        news_data = future.result(timeout=30.0)  # 最多等待30秒
-                        if news_data:
-                            result_data.append(f"## Google新闻\n{news_data}")
-                            logger.info(f"✅ 成功获取Google新闻")
-                        else:
-                            logger.warning(f"⚠️ Google新闻返回空结果")
-                    except FutureTimeoutError:
-                        logger.warning(f"⚠️ Google新闻获取超时（30秒），跳过Google新闻以避免阻塞流程")
-                    except Exception as e:
-                        logger.error(f"❌ Google新闻获取失败: {e}")
-            except Exception as google_e:
-                logger.error(f"❌ Google新闻获取异常: {google_e}")
 
         if not result_data:
             result_data.append("## 新闻结果\n当前未获取到可用新闻数据。")

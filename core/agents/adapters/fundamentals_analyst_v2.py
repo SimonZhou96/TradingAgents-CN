@@ -539,18 +539,18 @@ class FundamentalsAnalystAgentV2(BaseAgent):
                 "整体基本面背景",
             ),
         ]
-        if is_china:
+        if is_china or market_info.get("is_hk") or market_info.get("is_us"):
             tool_plan.extend(
                 [
                     (
                         "get_financial_statements",
                         {"ticker": ticker, "limit": 4},
-                        "最近季度财报明细",
+                        "最近季度财报明细" if is_china else "年度财报明细（保留原始期间和币种）",
                     ),
                     (
                         "get_cash_flow_statement",
                         {"ticker": ticker, "limit": 4},
-                        "最近季度现金流量表",
+                        "最近季度现金流量表" if is_china else "年度现金流量表（保留原始期间和币种）",
                     ),
                 ]
             )

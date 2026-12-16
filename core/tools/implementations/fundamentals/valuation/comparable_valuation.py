@@ -53,7 +53,7 @@ def _calc_percentile(values: list[float], current: float) -> float | None:
     example="get_comparable_company_valuation(symbol='600519')",
     related_tools=["get_dcf_valuation", "get_stock_valuation_context"],
 )
-def get_comparable_company_valuation(symbol: Annotated[str, "A 股股票代码，如 600519、000001"]) -> str:
+def get_comparable_company_valuation(symbol: Annotated[str, "A/港/美股代码，如600519、01810、AAPL"]) -> str:
     """计算可比公司估值，通过与行业PE/PB/PS对比评估估值水平。
 
     Args:
@@ -93,6 +93,13 @@ def get_comparable_company_valuation(symbol: Annotated[str, "A 股股票代码�
 
         异常时返回 dict：{"status": "error", "message": ...}
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    if not StockUtils.is_china_stock(symbol):
+        from core.skill_runtime.standard_financial_apis import get_peer_relative_valuation
+        try:
+            return json.dumps(get_peer_relative_valuation(symbol), ensure_ascii=False, default=str)
+        except Exception:
+            return json.dumps({'status':'pending','symbol':symbol,'reason':'peer_source_unavailable'})
     try:
         warnings: list[str] = []
 

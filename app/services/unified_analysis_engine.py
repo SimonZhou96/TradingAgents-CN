@@ -14,7 +14,10 @@ from datetime import datetime
 from app.models.analysis import UnifiedAnalysisTask, AnalysisTaskType, AnalysisStatus
 from app.services.workflow_registry import AnalysisWorkflowRegistry
 from app.utils.timezone import now_tz
-from core.workflow.default_workflow_provider import get_default_workflow_provider
+from core.workflow.default_workflow_provider import (
+    SYSTEM_V2_STOCK_ANALYSIS_WORKFLOW_ID,
+    get_default_workflow_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +80,9 @@ class UnifiedAnalysisEngine:
             task_type = AnalysisTaskType(task_type)
 
         workflow_type = self._workflow_type_for_task(task_type, task.task_params)
+
+        if task_type == AnalysisTaskType.STOCK_ANALYSIS and task.task_params.get("research_brief") is True:
+            return SYSTEM_V2_STOCK_ANALYSIS_WORKFLOW_ID
 
         # 优先级 1：任务显式指定的 workflow_id
         explicit_workflow_id = task.workflow_id or task.task_params.get("workflow_id")
@@ -187,14 +193,24 @@ class UnifiedAnalysisEngine:
 
         # 5. 执行分析
         try:
-            if engine_type == "workflow":
-                result = await self._execute_via_workflow(task, config, progress_callback)
-            elif engine_type == "legacy":
-                result = await self._execute_via_legacy(task, config, progress_callback)
-            elif engine_type == "llm":
-                result = await self._execute_via_llm(task, config, progress_callback)
-            else:
-                raise ValueError(f"不支持的引擎类型: {engine_type}")
+            from langchain_core.callbacks.usage import get_usage_metadata_callback
+            with get_usage_metadata_callback() as usage_callback:
+                if engine_type == "workflow":
+                    result = await self._execute_via_workflow(task, config, progress_callback)
+                elif engine_type == "legacy":
+                    result = await self._execute_via_legacy(task, config, progress_callback)
+                elif engine_type == "llm":
+                    result = await self._execute_via_llm(task, config, progress_callback)
+                else:
+                    raise ValueError(f"不支持的引擎类型: {engine_type}")
+
+            usage = usage_callback.usage_metadata
+            metrics = dict(result.get("performance_metrics") or {})
+            metrics["token_usage_by_model"] = usage
+            metrics["metering_status"] = "observed" if usage else "unavailable"
+            if usage:
+                result["tokens_used"] = sum(item.get("total_tokens", 0) for item in usage.values())
+            result["performance_metrics"] = metrics
 
             # 6. 更新任务状态
             task.status = AnalysisStatus.COMPLETED
@@ -252,150 +268,61 @@ class UnifiedAnalysisEngine:
             return {}
 
         from app.core.database import get_mongo_db
-
-        db = get_mongo_db()
-
-        # 获取系统配置
-        config_doc = await db.system_configs.find_one(
-            {"is_active": True},
-            sort=[("version", -1)]
+        from app.services.config_service import config_service
+        from app.utils.api_key_utils import (
+            get_env_api_key_for_provider, has_valid_api_key, is_valid_api_key,
         )
 
-        if not config_doc or "llm_configs" not in config_doc:
-            self.logger.warning("数据库中没有 LLM 配置")
-            return {}
+        db = get_mongo_db()
+        config_doc = await db.system_configs.find_one(
+            {"is_active": True}, sort=[("version", -1)]
+        )
+        if not config_doc:
+            raise ValueError("未配置分析模型，请先在模型配置中完成设置")
 
-        llm_configs = config_doc["llm_configs"]
-
-        # 查找匹配的模型配置
-        target_model = quick_model or deep_model
-        model_config = None
-
-        for cfg in llm_configs:
-            if cfg.get("model_name") == target_model and cfg.get("enabled", True):
-                model_config = cfg
-                break
-
-        if not model_config:
-            self.logger.warning(f"未找到模型配置: {target_model}")
-            return {}
-
-        # 获取厂家配置
-        provider_name = model_config.get("provider", "")
-        provider_doc = await db.llm_providers.find_one({"name": provider_name})
-
-        # 🔥 确定 API Key（优先级：模型配置 > 厂家配置 > 环境变量）
-        api_key = None
-        model_api_key = model_config.get("api_key", "")
-        if model_api_key and model_api_key.strip() and model_api_key != "your-api-key" and not model_api_key.startswith("sk-xxx"):
-            api_key = model_api_key
-            self.logger.info(f"✅ [LLM配置] 使用模型配置的 API Key")
-        elif provider_doc:
-            provider_api_key = provider_doc.get("api_key", "")
-            if provider_api_key and provider_api_key.strip() and provider_api_key != "your-api-key" and not provider_api_key.startswith("sk-xxx"):
-                api_key = provider_api_key
-                self.logger.info(f"✅ [LLM配置] 使用厂家配置的 API Key")
-        
-        backend_url = model_config.get("api_base", "")
-        if provider_doc and not backend_url:
-            backend_url = provider_doc.get("default_base_url", "")
-
-        # 如果数据库没有 API Key，尝试从环境变量获取
-        if not api_key:
-            import os
-            env_key_map = {
-                "openai": "OPENAI_API_KEY",
-                "deepseek": "DEEPSEEK_API_KEY",
-                "dashscope": "DASHSCOPE_API_KEY",
-                "google": "GOOGLE_API_KEY",
-                "zhipu": "ZHIPU_API_KEY",
-                "siliconflow": "SILICONFLOW_API_KEY",
+        providers = {}
+        resolved = {}
+        for role, model_name in (("quick", quick_model or deep_model), ("deep", deep_model or quick_model)):
+            model = config_service._select_llm_config(
+                config_doc.get("llm_configs", []), model_name=model_name,
+                preferred_provider=(config_doc.get("system_settings") or {}).get("default_provider"),
+            )
+            if not model or not model.get("enabled", True):
+                raise ValueError(f"{role} 分析模型未配置或已禁用：{model_name}")
+            provider_name = model.get("provider", "")
+            if provider_name not in providers:
+                providers[provider_name] = await db.llm_providers.find_one({"name": provider_name})
+            provider = providers[provider_name]
+            if not provider or not provider.get("is_active", True):
+                raise ValueError(f"模型厂家未配置或已禁用：{provider_name}")
+            if not has_valid_api_key(model, providers):
+                raise ValueError(f"模型 {model_name} 缺少有效凭证，请在模型厂家配置中设置")
+            api_key = next((value for value in (
+                model.get("api_key"), provider.get("api_key"),
+                get_env_api_key_for_provider(provider_name),
+            ) if is_valid_api_key(value)), None)
+            resolved[role] = {
+                "model": model, "provider": provider_name, "api_key": api_key,
+                "backend_url": model.get("api_base") or provider.get("default_base_url") or "",
             }
-            env_name = env_key_map.get(provider_name.lower())
-            if env_name:
-                api_key = os.getenv(env_name)
 
-        # 🔥 获取快速模型配置
-        quick_model_config = None
-        if quick_model:
-            for cfg in llm_configs:
-                if cfg.get("model_name") == quick_model and cfg.get("enabled", True):
-                    quick_model_config = cfg
-                    break
-        
-        # 🔥 获取深度模型配置
-        deep_model_config = None
-        if deep_model and deep_model != quick_model:
-            for cfg in llm_configs:
-                if cfg.get("model_name") == deep_model and cfg.get("enabled", True):
-                    deep_model_config = cfg
-                    break
-        
-        # 如果深度模型配置不存在，使用快速模型配置
-        if not deep_model_config:
-            deep_model_config = quick_model_config or model_config
-        
-        # 获取深度模型的provider和api_key（如果不同）
-        deep_provider_name = provider_name
-        deep_api_key = api_key
-        deep_backend_url = backend_url
-        
-        if deep_model_config and deep_model_config != quick_model_config:
-            deep_provider_name = deep_model_config.get("provider", provider_name)
-            # 🔥 确定深度模型的 API Key（优先级：模型配置 > 厂家配置 > 环境变量）
-            deep_model_api_key = deep_model_config.get("api_key", "")
-            if deep_model_api_key and deep_model_api_key.strip() and deep_model_api_key != "your-api-key" and not deep_model_api_key.startswith("sk-xxx"):
-                deep_api_key = deep_model_api_key
-                self.logger.info(f"✅ [LLM配置] 深度模型使用模型配置的 API Key")
-            elif deep_provider_name != provider_name:
-                deep_provider_doc = await db.llm_providers.find_one({"name": deep_provider_name})
-                if deep_provider_doc:
-                    deep_provider_api_key = deep_provider_doc.get("api_key", "")
-                    if deep_provider_api_key and deep_provider_api_key.strip() and deep_provider_api_key != "your-api-key" and not deep_provider_api_key.startswith("sk-xxx"):
-                        deep_api_key = deep_provider_api_key
-                        self.logger.info(f"✅ [LLM配置] 深度模型使用厂家配置的 API Key")
-                    deep_backend_url = deep_model_config.get("api_base", "") or deep_provider_doc.get("default_base_url", "")
-            if not deep_api_key or deep_api_key.startswith("sk-xxx"):
-                        import os
-                        env_key_map = {
-                            "openai": "OPENAI_API_KEY",
-                            "deepseek": "DEEPSEEK_API_KEY",
-                            "dashscope": "DASHSCOPE_API_KEY",
-                            "google": "GOOGLE_API_KEY",
-                            "zhipu": "ZHIPU_API_KEY",
-                            "siliconflow": "SILICONFLOW_API_KEY",
-                        }
-                        env_name = env_key_map.get(deep_provider_name.lower())
-                        if env_name:
-                            deep_api_key = os.getenv(env_name) or deep_api_key
-            else:
-                deep_backend_url = deep_model_config.get("api_base", "") or backend_url
-        
+        quick, deep = resolved["quick"], resolved["deep"]
         result = {
-            "llm_provider": provider_name,
-            "quick_think_llm": quick_model or target_model,
-            "deep_think_llm": deep_model or target_model,
-            "backend_url": backend_url,
-            "api_key": api_key,
-            "quick_api_key": api_key,
-            "deep_api_key": deep_api_key,
-            "quick_temperature": (quick_model_config or model_config).get("temperature", 0.1),
-            "quick_max_tokens": (quick_model_config or model_config).get("max_tokens", 2000),
-            "quick_timeout": (quick_model_config or model_config).get("timeout", 60),
-            "deep_temperature": deep_model_config.get("temperature", 0.1) if deep_model_config else (quick_model_config or model_config).get("temperature", 0.1),
-            "deep_max_tokens": deep_model_config.get("max_tokens", 4000) if deep_model_config else (quick_model_config or model_config).get("max_tokens", 4000),
-            "deep_timeout": deep_model_config.get("timeout", 120) if deep_model_config else (quick_model_config or model_config).get("timeout", 120),
-            "deep_backend_url": deep_backend_url,  # 🔥 始终返回深度模型的backend_url
+            "llm_provider": quick["provider"],
+            "deep_llm_provider": deep["provider"],
+            "quick_think_llm": quick_model or deep_model,
+            "deep_think_llm": deep_model or quick_model,
+            "api_key": quick["api_key"],
+            "quick_api_key": quick["api_key"],
+            "deep_api_key": deep["api_key"],
+            "backend_url": quick["backend_url"],
+            "deep_backend_url": deep["backend_url"],
         }
-        
-        # 如果深度模型和快速模型使用不同的provider，添加深度模型的provider信息
-        if deep_provider_name != provider_name:
-            result["deep_llm_provider"] = deep_provider_name
-
-        self.logger.info(f"从数据库获取模型配置: provider={provider_name}, quick={quick_model}, deep={deep_model}")
-        self.logger.info(f"  quick: temperature={result['quick_temperature']}, max_tokens={result['quick_max_tokens']}, timeout={result['quick_timeout']}")
-        self.logger.info(f"  deep: temperature={result['deep_temperature']}, max_tokens={result['deep_max_tokens']}, timeout={result['deep_timeout']}")
-
+        for role, value in resolved.items():
+            for field, default in (("temperature", 0.1), ("max_tokens", 2000 if role == "quick" else 4000),
+                                   ("timeout", 60 if role == "quick" else 120)):
+                result[f"{role}_{field}"] = value["model"].get(field, default)
+        self.logger.info("分析模型配置已校验：quick=%s, deep=%s", quick_model, deep_model)
         return result
 
     async def _call_progress_callback(
@@ -708,6 +635,9 @@ class UnifiedAnalysisEngine:
                     )
             except Exception as _e:
                 self.logger.warning(f"⚠️ 读取系统默认模型失败: {_e}")
+
+        if not quick_model and not deep_model and not workflow_inputs.get("debug_mode"):
+            raise ValueError("未配置默认分析模型，请在配置管理中选择可用模型")
 
         if quick_model:
             legacy_config["quick_think_llm"] = quick_model

@@ -5,6 +5,7 @@
 """
 
 import time
+import re
 import json
 import os
 import pandas as pd
@@ -225,7 +226,7 @@ class ImprovedHKStockProvider:
                     # 尝试获取港股实时行情（包含名称）
                     try:
                         # 使用新浪财经接口（更稳定）
-                        df = ak.stock_hk_spot()
+                        df = ak.stock_hk_spot_sina()
                         if df is not None and not df.empty:
                             # 查找匹配的股票
                             matched = df[df['代码'] == normalized_symbol]
@@ -318,11 +319,22 @@ class ImprovedHKStockProvider:
             logger.info(f"🔄 [AKShare-新浪] 获取港股历史数据 DataFrame: {symbol} ({start_date} ~ {end_date})")
 
             # 使用新浪财经接口获取历史数据
-            df = ak.stock_hk_daily(symbol=normalized_symbol, adjust="qfq")
+            df = ak.stock_hk_hist_sina(symbol=normalized_symbol, period="daily", adjust="qfq")
 
             if df is None or df.empty:
                 logger.warning(f"⚠️ [AKShare-新浪] 返回空数据: {symbol}")
                 return pd.DataFrame()
+
+            df = df.rename(columns={'日期': 'date', '开盘': 'open', '最高': 'high', '最低': 'low', '收盘': 'close', '成交量': 'volume', '成交额': 'amount'})
+            required = ['date', 'open', 'high', 'low', 'close', 'volume']
+            if not all(column in df.columns for column in required):
+                logger.warning('港股行情缺少必要列: %s', list(df.columns))
+                return pd.DataFrame()
+            for column in required[1:]:
+                df[column] = pd.to_numeric(df[column], errors='coerce')
+            df['date'] = pd.to_datetime(df['date'], errors='coerce')
+            df = df.dropna(subset=required).sort_values('date').drop_duplicates('date')
+            df = df[(df[['open', 'high', 'low', 'close']] > 0).all(axis=1) & (df['volume'] >= 0)]
 
             # 过滤日期范围
             df['date'] = pd.to_datetime(df['date'])
@@ -357,6 +369,45 @@ class ImprovedHKStockProvider:
         except Exception as e:
             logger.error(f"❌ [港股] 获取日线数据失败: {symbol} - {e}")
             return pd.DataFrame()
+
+    def get_financial_statements(self, symbol: str, statement_type: str, limit: int = 4, period: str = "年度") -> Dict[str, Any]:
+        """查询港股年度或实际报告期原始三表，不推导未披露的单季度数据。"""
+        if period not in ('年度', '报告期') or statement_type not in ('利润表', '资产负债表', '现金流量表'):
+            return {}
+        normalized = self._normalize_hk_symbol(symbol)
+        limit = max(1, min(int(limit), 8))
+        key = f'raw_financial_{normalized}_{statement_type}_8'
+        if period != '年度':
+            key += f'_{period}'
+        if self._is_cache_valid(key):
+            payload = self.cache[key]['data']
+            records = payload.get('records', [])
+            dates = sorted({str(row.get('报告期') or row.get('REPORT_DATE')) for row in records}, reverse=True)[:limit]
+            return {**payload, 'records': [row for row in records if str(row.get('报告期') or row.get('REPORT_DATE')) in dates]}
+        try:
+            import akshare as ak
+            self._rate_limit()
+            frame = ak.stock_financial_hk_report_em(symbol=normalized, indicator=statement_type, period=period)
+            if frame is None or frame.empty:
+                return {}
+            date_column = '报告期' if '报告期' in frame.columns else 'REPORT_DATE'
+            if date_column in frame.columns:
+                dates = sorted(frame[date_column].dropna().unique(), reverse=True)[:8]
+                frame = frame[frame[date_column].isin(dates)]
+            if '项目名称' in frame.columns and '金额' in frame.columns:
+                frame = frame[[column for column in ('报告期', '报告期类型代码', '财年截止日', 'START_DATE', '开始日期', '项目代码', '项目名称', '金额', '币种', '单位') if column in frame.columns]]
+            payload = {'symbol': normalized, 'source': 'akshare_eastmoney', 'statement_type': statement_type,
+                       'period': period, 'currency': self.cache.get(f'financial_{normalized}', {}).get('data', {}).get('currency', '报表接口未提供'),
+                       'records': json.loads(frame.to_json(orient='records', date_format='iso', force_ascii=False)),
+                       'note': '币种及单位以原始报表字段为准；报告期不等于披露时间，不作为历史时点可得性证明。'}
+            self.cache[key] = {'data': payload, 'timestamp': time.time()}
+            self._save_cache()
+            records = payload['records']
+            dates = sorted({str(row.get('报告期') or row.get('REPORT_DATE')) for row in records}, reverse=True)[:limit]
+            return {**payload, 'records': [row for row in records if str(row.get('报告期') or row.get('REPORT_DATE')) in dates]}
+        except Exception as exc:
+            logger.warning('港股报表查询失败 %s %s: %s', normalized, statement_type, exc)
+            return {}
 
     def get_financial_indicators(self, symbol: str) -> Dict[str, Any]:
         """
@@ -396,12 +447,14 @@ class ImprovedHKStockProvider:
                 return {}
 
             # 获取最新一期数据
+            df = df.sort_values("REPORT_DATE", ascending=False)
             latest = df.iloc[0]
 
             # 提取关键指标
             indicators = {
                 # 基本信息
                 'report_date': str(latest.get('REPORT_DATE', '')),
+                'currency': str(latest.get('CURRENCY', '未知')),
                 'fiscal_year': str(latest.get('FISCAL_YEAR', '')),
 
                 # 每股指标
@@ -454,6 +507,60 @@ class ImprovedHKStockProvider:
             logger.error(f"❌ [港股财务指标] 获取失败: {symbol} - {e}")
             return {}
 
+    def get_company_news(self, symbol: str, start_date: str, end_date: str, limit: int = 20) -> Dict[str, Any]:
+        """按已验证公司名和港股代码查询新闻；失败与有效空结果分开。"""
+        normalized = self._normalize_hk_symbol(symbol)
+        limit = max(1, min(int(limit), 30))
+        key = f'news_{normalized}_{start_date}_{end_date}'
+        cached = self.cache.get(key, {})
+        if self._is_cache_valid(key) and time.time() - cached.get('timestamp', 0) < 900:
+            payload = cached['data']
+            return {**payload, 'items': payload.get('items', [])[:limit]}
+        source = 'akshare_eastmoney_hk_news'
+        try:
+            import akshare as ak
+            info = self.get_stock_info(normalized)
+            name = info.get('name')
+            if not name or str(name).startswith('港股'):
+                return {'status': 'unavailable', 'source': source, 'items': [], 'reason': 'unverified_company_name'}
+            query = f'{name} {normalized}'
+            self._rate_limit()
+            frame = ak.stock_news_em(symbol=query)
+            required = {'新闻标题', '新闻内容', '发布时间', '文章来源', '新闻链接'}
+            if frame is None or not required.issubset(frame.columns):
+                raise ValueError('新闻接口字段不完整')
+            items = []
+            aliases = [str(value).lower() for value in (name, info.get('english_name')) if value]
+            start = pd.Timestamp(start_date).normalize()
+            end = pd.Timestamp(end_date).normalize() + pd.Timedelta(days=1)
+            seen = set()
+            for row in frame.to_dict(orient='records'):
+                stamp = pd.to_datetime(row.get('发布时间'), errors='coerce')
+                if pd.isna(stamp) or not start <= stamp < end:
+                    continue
+                title = re.sub(r'<[^>]+>', '', str(row.get('新闻标题') or '')).strip()
+                content = re.sub(r'<[^>]+>', '', str(row.get('新闻内容') or '')).strip()
+                url = str(row.get('新闻链接') or '').strip()
+                text = (title + ' ' + content).lower()
+                code_matches = re.search(r'(?<!\d)0?' + re.escape(normalized.lstrip('0')) + r'(?!\d)', text)
+                if not title or not url.startswith(('http://', 'https://')) or not (code_matches or any(alias in text for alias in aliases)):
+                    continue
+                if (title, url) in seen:
+                    continue
+                seen.add((title, url))
+                items.append({'title': title, 'content': content, 'summary': content[:500],
+                              'publish_time': str(stamp), 'source': str(row.get('文章来源') or '东方财富'),
+                              'url': url, 'data_source': source})
+            items.sort(key=lambda item: item['publish_time'], reverse=True)
+            payload = {'status': 'ok' if items else 'empty', 'source': source, 'query': query,
+                       'symbol': normalized, 'items': items, 'time_basis': '供应商发布时间'}
+            self.cache[key] = {'data': payload, 'timestamp': time.time()}
+            self._save_cache()
+            return {**payload, 'items': items[:limit]}
+        except Exception as exc:
+            logger.warning('港股新闻查询不可用 %s: %s', normalized, type(exc).__name__)
+            return {'status': 'request_failed', 'source': source, 'items': [], 'error': type(exc).__name__}
+
     def get_stock_info(self, symbol: str) -> Dict[str, Any]:
         """
         获取港股基本信息
@@ -464,30 +571,31 @@ class ImprovedHKStockProvider:
         Returns:
             Dict: 港股信息
         """
+        normalized = self._normalize_hk_symbol(symbol)
+        key = f'profile_{normalized}'
+        if self._is_cache_valid(key):
+            return self.cache[key]['data']
         try:
-            company_name = self.get_company_name(symbol)
-
-            return {
-                'symbol': symbol,
-                'name': company_name,
-                'currency': 'HKD',
-                'exchange': 'HKG',
-                'market': '港股',
-                'source': 'improved_hk_provider'
-            }
-            
-        except Exception as e:
-            logger.error(f"❌ [港股] 获取股票信息失败: {e}")
-            clean_symbol = self._normalize_hk_symbol(symbol)
-            return {
-                'symbol': symbol,
-                'name': f'港股{clean_symbol}',
-                'currency': 'HKD',
-                'exchange': 'HKG',
-                'market': '港股',
-                'source': 'error',
-                'error': str(e)
-            }
+            import akshare as ak
+            self._rate_limit()
+            frame = ak.stock_hk_company_profile_em(symbol=normalized)
+            if frame is not None and not frame.empty:
+                row = frame.iloc[0]
+                data = {'symbol': normalized, 'name': row.get('公司名称'),
+                        'english_name': row.get('英文名称'), 'industry': row.get('所属行业'),
+                        'currency': 'HKD', 'exchange': 'HKG', 'market': '港股',
+                        'source': 'akshare_eastmoney_profile'}
+                data = {field: (None if pd.isna(value) else value) for field, value in data.items()}
+                if data.get('name'):
+                    self.cache[key] = {'data': data, 'timestamp': time.time()}
+                    self._save_cache()
+                    return data
+        except Exception as exc:
+            logger.warning('港股公司档案不可用 %s: %s', normalized, type(exc).__name__)
+        name = self.get_company_name(normalized)
+        return {'symbol': normalized, 'name': name, 'currency': 'HKD', 'exchange': 'HKG',
+                'market': '港股', 'source': 'improved_hk_provider',
+                'warnings': ['公司档案未取得，行业等缺失字段不推断。']}
 
 
 # 全局实例
@@ -573,7 +681,8 @@ def get_hk_stock_data_akshare(symbol: str, start_date: str = None, end_date: str
         provider = get_improved_hk_provider()
         
         # 使用 get_daily_data 获取数据
-        df = provider.get_daily_data(symbol, start_date, end_date)
+        warmup_start = (pd.to_datetime(start_date) - timedelta(days=252)).strftime('%Y-%m-%d') if start_date else None
+        df = provider.get_daily_data(symbol, warmup_start, end_date)
 
         if df is None or df.empty:
             logger.warning(f"⚠️ [AKShare-新浪] 返回空数据: {symbol}")
@@ -590,6 +699,10 @@ def get_hk_stock_data_akshare(symbol: str, start_date: str = None, end_date: str
         # 🔥 使用统一的技术指标计算函数
         from tradingagents.tools.analysis.indicators import add_all_indicators
         df = add_all_indicators(df, close_col='close', high_col='high', low_col='low')
+        if start_date:
+            df = df[pd.to_datetime(df['date']) >= pd.to_datetime(start_date)]
+        if df.empty:
+            return f'❌ 无法获取港股{symbol}的请求日期数据'
 
         # 🔥 获取财务指标并计算 PE、PB
         financial_indicators = provider.get_financial_indicators(symbol)
@@ -603,7 +716,7 @@ def get_hk_stock_data_akshare(symbol: str, start_date: str = None, end_date: str
         pb_ratio = None
         financial_section = ""
 
-        if financial_indicators:
+        if financial_indicators and financial_indicators.get('currency') in ('港币', '港元', 'HKD'):
             eps_ttm = financial_indicators.get('eps_ttm')
             bps = financial_indicators.get('bps')
 
@@ -656,6 +769,7 @@ def get_hk_stock_data_akshare(symbol: str, start_date: str = None, end_date: str
 **数据源**: AKShare (新浪财经)
 **日期范围**: {start_date} ~ {end_date}
 **数据条数**: {len(df)} 条
+**实际数据日期**: {latest['date']}
 
 ### 最新价格信息
 - 最新价: HK${latest['close']:.2f}
@@ -729,7 +843,7 @@ def _get_async_lock():
 async def get_hk_stock_info_akshare_async(symbol: str) -> Dict[str, Any]:
     """
     异步版本：直接使用 akshare 获取港股信息（避免循环调用）
-    🔥 使用全局缓存 + 异步锁，避免重复调用 ak.stock_hk_spot()
+    🔥 使用全局缓存 + 异步锁，避免重复调用 ak.stock_hk_spot_sina()
     🔥 在线程池中执行同步的 AKShare 调用，避免阻塞事件循环
 
     Args:
@@ -781,7 +895,7 @@ async def get_hk_stock_info_akshare_async(symbol: str) -> Dict[str, Any]:
                         logger.info(f"🔄 [AKShare缓存-异步] 缓存过期（{elapsed:.1f}秒前），在线程池中调用 API 刷新")
                         # 🔥 在线程池中执行同步的 AKShare 调用，避免阻塞事件循环
                         df = await asyncio.wait_for(
-                            asyncio.to_thread(ak.stock_hk_spot),
+                            asyncio.to_thread(ak.stock_hk_spot_sina),
                             timeout=30.0  # 30秒超时
                         )
                         cache['data'] = df
@@ -791,7 +905,7 @@ async def get_hk_stock_info_akshare_async(symbol: str) -> Dict[str, Any]:
                     # 缓存为空，首次调用（在线程池中执行）
                     logger.info(f"🔄 [AKShare缓存-异步] 首次获取港股数据（在线程池中执行）")
                     df = await asyncio.wait_for(
-                        asyncio.to_thread(ak.stock_hk_spot),
+                        asyncio.to_thread(ak.stock_hk_spot_sina),
                         timeout=30.0  # 30秒超时
                     )
                     cache['data'] = df
@@ -869,7 +983,7 @@ async def get_hk_stock_info_akshare_async(symbol: str) -> Dict[str, Any]:
 def get_hk_stock_info_akshare(symbol: str) -> Dict[str, Any]:
     """
     同步版本：直接使用 akshare 获取港股信息（避免循环调用）
-    🔥 使用全局缓存 + 线程锁，避免重复调用 ak.stock_hk_spot()
+    🔥 使用全局缓存 + 线程锁，避免重复调用 ak.stock_hk_spot_sina()
     ⚠️ 注意：此函数是同步的，如果在异步环境中调用，应使用 get_hk_stock_info_akshare_async
 
     Args:
@@ -921,14 +1035,14 @@ def get_hk_stock_info_akshare(symbol: str) -> Dict[str, Any]:
                     else:
                         # 缓存过期，需要调用 API
                         logger.info(f"🔄 [AKShare缓存-{thread_id}] 缓存过期（{elapsed:.1f}秒前），调用 API 刷新")
-                        df = ak.stock_hk_spot()
+                        df = ak.stock_hk_spot_sina()
                         cache['data'] = df
                         cache['timestamp'] = now
                         logger.info(f"✅ [AKShare缓存-{thread_id}] 已缓存 {len(df)} 只港股数据")
                 else:
                     # 缓存为空，首次调用
                     logger.info(f"🔄 [AKShare缓存-{thread_id}] 首次获取港股数据")
-                    df = ak.stock_hk_spot()
+                    df = ak.stock_hk_spot_sina()
                     cache['data'] = df
                     cache['timestamp'] = now
                     logger.info(f"✅ [AKShare缓存-{thread_id}] 已缓存 {len(df)} 只港股数据")

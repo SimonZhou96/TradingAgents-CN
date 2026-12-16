@@ -61,6 +61,7 @@ class AnalysisParameters(BaseModel):
     custom_prompt: Optional[str] = None
     include_sentiment: bool = True
     include_risk: bool = True
+    research_brief: Optional[bool] = None  # 单股研究默认开启，其他入口保留原流程
     language: str = "zh-CN"
     # 模型配置
     quick_analysis_model: Optional[str] = "qwen-turbo"
@@ -185,6 +186,9 @@ class SingleAnalysisRequest(BaseModel):
     symbol: Optional[str] = Field(None, description="6位股票代码")
     stock_code: Optional[str] = Field(None, description="股票代码(已废弃,使用symbol)")
     parameters: Optional[AnalysisParameters] = None
+
+    def uses_research_brief(self) -> bool:
+        return self.parameters is None or self.parameters.research_brief is not False
 
     def get_symbol(self) -> str:
         """获取股票代码(兼容旧字段)"""

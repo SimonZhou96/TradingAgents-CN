@@ -1,6 +1,6 @@
 /**
  * 股票代码格式验证工具
- * 支持 A股、ETF 的代码格式验证
+ * 支持 A股、ETF、港股、美股 的代码格式验证
  */
 
 export interface StockValidationResult {
@@ -133,7 +133,7 @@ export function validateHKStock(code: string): StockValidationResult {
  */
 export function validateStockCode(
   code: string,
-  marketHint?: 'A股' | 'ETF'
+  marketHint?: 'A股' | 'ETF' | '港股' | '美股'
 ): StockValidationResult {
   if (!code || !code.trim()) {
     return {
@@ -151,6 +151,10 @@ export function validateStockCode(
         return validateAStock(trimmedCode)
       case 'ETF':
         return validateETF(trimmedCode)
+      case '港股':
+        return validateHKStock(trimmedCode)
+      case '美股':
+        return validateUSStock(trimmedCode)
     }
   }
   
@@ -167,12 +171,16 @@ export function validateStockCode(
       return validateAStock(cleanCode)
     }
     
+    if (cleanCode.length >= 1 && cleanCode.length <= 5) return validateHKStock(cleanCode)
+
     return {
       valid: false,
-      message: '数字代码长度不正确（A股必须是6位数字）'
+      message: '数字代码长度不正确（A股6位，港股1-5位）'
     }
   }
   
+  if (/^[A-Za-z]{1,5}(\.[A-Za-z])?$/.test(trimmedCode)) return validateUSStock(trimmedCode)
+
   return {
     valid: false,
     message: '无法识别的股票代码格式'
@@ -220,7 +228,7 @@ export function getStockCodeExamples(market: 'A股' | '美股' | '港股' | 'ETF
  * @param code 原始代码
  * @param market 市场类型
  */
-export function formatStockCode(code: string, market: 'A股' | 'ETF'): string {
+export function formatStockCode(code: string, market: 'A股' | 'ETF' | '港股' | '美股'): string {
   const validation = validateStockCode(code, market)
   return validation.normalizedCode || code
 }

@@ -1,4 +1,4 @@
-// 市场参数规范化：V3.0 聚焦 A 股，港美股已暂停
+// 市场参数规范化
 export const normalizeMarketForAnalysis = (market: any): string => {
   const raw = String(market ?? '').trim()
   const upper = raw.toUpperCase()
@@ -7,6 +7,8 @@ export const normalizeMarketForAnalysis = (market: any): string => {
   const isA = [
     'A股', '主板', '创业板', '科创板', '中小板', '沪市', '深市', '上交所', '深交所', '北交所'
   ].includes(cn) || ['CN', 'SH', 'SZ', 'SSE', 'SZSE'].includes(upper)
+  if (['港股', '香港'].includes(cn) || ['HK', 'HKEX', 'HONG_KONG'].includes(upper)) return '港股'
+  if (['美股', '美国'].includes(cn) || ['US', 'USA', 'NASDAQ', 'NYSE'].includes(upper)) return '美股'
   if (isETF) return 'ETF'
   if (isA) return 'A股'
   // 默认按A股处理
@@ -25,6 +27,9 @@ export const exchangeCodeToMarket = (exchangeCode: string): string => {
   if (['sz', 'sh', 'bj', 'sse', 'szse', 'bse'].includes(code)) {
     return 'A股'
   }
+
+  if (['hk', 'hkex'].includes(code)) return '港股'
+  if (['us', 'nasdaq', 'nyse'].includes(code)) return '美股'
 
   // 默认返回A股
   return 'A股'
@@ -46,6 +51,9 @@ export const getMarketByStockCode = (stockCode: string): string => {
     }
     return 'A股'
   }
+
+  if (/^\d{1,5}$/.test(code)) return '港股'
+  if (/^[A-Z]{1,5}(\.[A-Z])?$/.test(code)) return '美股'
 
   // 默认返回A股
   return 'A股'

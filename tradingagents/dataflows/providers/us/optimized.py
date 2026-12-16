@@ -55,86 +55,146 @@ class OptimizedUSDataProvider:
 
         logger.info(f"📊 优化美股数据提供器初始化完成")
 
-    def get_daily_data(self, symbol: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+    def get_daily_data(self, symbol: str, start_date: str, end_date: str, source: Optional[str] = None) -> Optional[pd.DataFrame]:
         """
         获取美股日线数据 (返回 DataFrame)
         统一返回格式: columns=['date', 'open', 'high', 'low', 'close', 'volume']
         """
+        symbol = symbol.strip().upper().removeprefix('US.').replace('-', '.')
         logger.info(f"📈 获取美股DataFrame数据: {symbol} ({start_date} 到 {end_date})")
 
-        # 0. 尝试从缓存获取
-        try:
-            # 查找缓存 (Yahoo Finance)
-            cache_key = self.cache.find_cached_stock_data(
-                symbol=symbol,
-                start_date=start_date,
-                end_date=end_date,
-                data_source="yfinance",
-                max_age_hours=24  # 美股数据缓存24小时
-            )
+        if source is None and self.us_manager:
+            try:
+                source_order = self.us_manager._get_data_source_priority_order(symbol)
+                for candidate in source_order:
+                    if candidate.value not in ('akshare', 'yfinance', 'alpha_vantage'):
+                        continue
+                    frame = self.get_daily_data(symbol, start_date, end_date, source=candidate.value)
+                    if frame is not None and not frame.empty:
+                        return frame
+            except Exception as exc:
+                logger.warning('美股DataFrame降级查询失败: %s', type(exc).__name__)
+            return None
+        if source == 'akshare':
+            try:
+                import akshare as ak
+                import json
+                try:
+                    cache_key = self.cache.find_cached_stock_data(symbol=symbol, start_date=start_date,
+                        end_date=end_date, data_source='akshare_sina', max_age_hours=24)
+                    cached = self.cache.load_stock_data(cache_key) if cache_key else None
+                    cached = json.loads(cached) if cached else None
+                    if not isinstance(cached, dict) or cached.get('start_date') != start_date or cached.get('end_date') != end_date:
+                        cached = None
+                except Exception:
+                    cached = None
+                frame = pd.DataFrame(cached['records']) if cached else ak.stock_us_hist_sina(
+                    symbol=symbol.upper().removeprefix('US.'), period='daily', adjust='qfq')
+                frame.columns = [str(column).lower() for column in frame.columns]
+                required = ['date', 'open', 'high', 'low', 'close', 'volume']
+                if not all(column in frame.columns for column in required):
+                    raise ValueError('新浪美股返回缺少OHLCV字段')
+                frame = frame[required].copy()
+                frame['date'] = pd.to_datetime(frame['date'], errors='coerce')
+                for column in required[1:]:
+                    frame[column] = pd.to_numeric(frame[column], errors='coerce')
+                frame = frame.replace([float('inf'), float('-inf')], float('nan')).dropna().sort_values('date').drop_duplicates('date', keep='last')
+                frame = frame[(frame['date'] >= pd.Timestamp(start_date)) & (frame['date'] <= pd.Timestamp(end_date))]
+                frame = frame[(frame[['open','high','low','close']] > 0).all(axis=1) & (frame['volume'] >= 0)]
+                frame = frame[(frame['high'] >= frame[['open','close','low']].max(axis=1)) &
+                              (frame['low'] <= frame[['open','close','high']].min(axis=1))]
+                if frame.empty:
+                    raise ValueError('新浪美股请求区间无有效行情')
+                frame['date'] = frame['date'].dt.strftime('%Y-%m-%d')
+                try:
+                    self.cache.save_stock_data(symbol=symbol, data=json.dumps({'start_date': start_date, 'end_date': end_date,
+                        'records': json.loads(frame.to_json(orient='records'))}),
+                        start_date=start_date, end_date=end_date, data_source='akshare_sina')
+                except Exception:
+                    logger.warning('新浪美股缓存写入失败，保留已取得行情')
+                return frame
+            except Exception as exc:
+                logger.warning('新浪美股数据不可用 %s: %s', symbol, type(exc).__name__)
+                if source == 'akshare':
+                    return None
+
+        if source != 'alpha_vantage':
+            # 0. 尝试从缓存获取
+            try:
+                # 查找缓存 (Yahoo Finance)
+                cache_key = self.cache.find_cached_stock_data(
+                    symbol=symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                    data_source="yfinance",
+                    max_age_hours=24  # 美股数据缓存24小时
+                )
             
-            if cache_key:
-                df = self.cache.load_stock_data(cache_key)
-                if df is not None and not df.empty:
-                    # 确保日期列格式正确
-                    if 'date' not in df.columns and isinstance(df.index, pd.DatetimeIndex):
-                        df = df.reset_index()
-                        df.rename(columns={'index': 'date', 'Date': 'date'}, inplace=True)
+                if cache_key:
+                    df = self.cache.load_stock_data(cache_key)
+                    if df is not None and not df.empty:
+                        # 确保日期列格式正确
+                        if 'date' not in df.columns and isinstance(df.index, pd.DatetimeIndex):
+                            df = df.reset_index()
+                            df.rename(columns={'index': 'date', 'Date': 'date'}, inplace=True)
                     
-                    # 确保列名小写
+                        # 确保列名小写
+                        df.columns = [c.lower() for c in df.columns]
+                    
+                        # 确保包含所需列
+                        required_cols = ['date', 'open', 'high', 'low', 'close', 'volume']
+                        if all(col in df.columns for col in required_cols):
+                            # 格式化日期
+                            if pd.api.types.is_datetime64_any_dtype(df['date']):
+                                df['date'] = df['date'].dt.strftime('%Y-%m-%d')
+                        
+                            df = df[required_cols]
+                            logger.info(f"✅ [缓存] 获取美股DataFrame成功: {symbol} ({len(df)}条)")
+                            return df
+            except Exception as e:
+                logger.warning(f"⚠️ 读取缓存失败: {e}")
+
+            # 1. 尝试使用 Yahoo Finance (最常用且返回 DataFrame)
+            try:
+                self._wait_for_rate_limit()
+                ticker = yf.Ticker(symbol.upper().removeprefix('US.').replace('.', '-'))
+                df = ticker.history(start=start_date, end=end_date, timeout=10)
+            
+                if not df.empty:
+                    # 重置索引，将 Date 变为列
+                    df = df.reset_index()
+                
+                    # 标准化列名
                     df.columns = [c.lower() for c in df.columns]
-                    
+                
                     # 确保包含所需列
                     required_cols = ['date', 'open', 'high', 'low', 'close', 'volume']
                     if all(col in df.columns for col in required_cols):
-                        # 格式化日期
-                        if pd.api.types.is_datetime64_any_dtype(df['date']):
-                            df['date'] = df['date'].dt.strftime('%Y-%m-%d')
-                        
+                        # 格式化日期列为字符串
+                        df['date'] = df['date'].dt.strftime('%Y-%m-%d')
+                    
+                        # 选择并排序列
                         df = df[required_cols]
-                        logger.info(f"✅ [缓存] 获取美股DataFrame成功: {symbol} ({len(df)}条)")
+                    
+                        # 保存到缓存
+                        try:
+                            self.cache.save_stock_data(
+                                symbol=symbol,
+                                data=df,
+                                start_date=start_date,
+                                end_date=end_date,
+                                data_source="yfinance"
+                            )
+                        except Exception as e:
+                            logger.warning(f"⚠️ 保存缓存失败: {e}")
+                    
+                        logger.info(f"✅ [Yahoo Finance] 获取美股DataFrame成功: {symbol} ({len(df)}条)")
                         return df
-        except Exception as e:
-            logger.warning(f"⚠️ 读取缓存失败: {e}")
+            except Exception as e:
+                logger.error(f"❌ [Yahoo Finance] 获取DataFrame失败: {e}")
 
-        # 1. 尝试使用 Yahoo Finance (最常用且返回 DataFrame)
-        try:
-            self._wait_for_rate_limit()
-            ticker = yf.Ticker(symbol.upper())
-            df = ticker.history(start=start_date, end=end_date)
-            
-            if not df.empty:
-                # 重置索引，将 Date 变为列
-                df = df.reset_index()
-                
-                # 标准化列名
-                df.columns = [c.lower() for c in df.columns]
-                
-                # 确保包含所需列
-                required_cols = ['date', 'open', 'high', 'low', 'close', 'volume']
-                if all(col in df.columns for col in required_cols):
-                    # 格式化日期列为字符串
-                    df['date'] = df['date'].dt.strftime('%Y-%m-%d')
-                    
-                    # 选择并排序列
-                    df = df[required_cols]
-                    
-                    # 保存到缓存
-                    try:
-                        self.cache.save_stock_data(
-                            symbol=symbol,
-                            data=df,
-                            start_date=start_date,
-                            end_date=end_date,
-                            data_source="yfinance"
-                        )
-                    except Exception as e:
-                        logger.warning(f"⚠️ 保存缓存失败: {e}")
-                    
-                    logger.info(f"✅ [Yahoo Finance] 获取美股DataFrame成功: {symbol} ({len(df)}条)")
-                    return df
-        except Exception as e:
-            logger.error(f"❌ [Yahoo Finance] 获取DataFrame失败: {e}")
+        if source == 'yfinance':
+            return None
 
         # 2. 如果 YFinance 失败，尝试 Alpha Vantage
         try:
@@ -177,6 +237,85 @@ class OptimizedUSDataProvider:
         logger.warning(f"⚠️ 无法获取美股DataFrame数据: {symbol}")
         return None
 
+    def get_financial_statements(self, symbol: str, statement_type: str, limit: int = 4, period: str = '年报') -> Dict[str, Any]:
+        """查询美股三表或主要指标；按供应商财年/期间缓存，不推算缺失数据。"""
+        import json
+        symbol = symbol.strip().upper().removeprefix('US.').replace('-', '.')
+        period = '年报' if period == '年度' else period
+        statement_type = '综合损益表' if statement_type == '利润表' else statement_type
+        if period not in ('年报', '单季报', '累计季报') or statement_type not in ('综合损益表', '资产负债表', '现金流量表', '主要指标'):
+            return {}
+        limit = max(1, min(int(limit), 8))
+        try:
+            if not self.us_manager or not any(source.value == 'akshare' for source in self.us_manager._get_data_source_priority_order(symbol)):
+                return {}
+        except Exception:
+            return {}
+        source = f'akshare_us_financial_{statement_type}_{period}'
+        payload = None
+        try:
+            key = self.cache.find_cached_stock_data(symbol=symbol, data_source=source, max_age_hours=24)
+            data = self.cache.load_stock_data(key) if key else None
+            cached = json.loads(data) if data else None
+            if isinstance(cached, dict) and cached.get('symbol') == symbol and cached.get('period') == period:
+                if cached.get('status') == 'ok':
+                    payload = cached
+                elif time.time() - cached.get('timestamp', 0) < 60:
+                    return {}
+        except Exception:
+            pass
+        if payload is None:
+            try:
+                import akshare as ak
+                self._wait_for_rate_limit()
+                frame = (ak.stock_financial_us_analysis_indicator_em(symbol=symbol, indicator=period)
+                         if statement_type == '主要指标' else
+                         ak.stock_financial_us_report_em(symbol=symbol, indicator=statement_type, period=period))
+                date_column = 'REPORT_DATE' if statement_type == '主要指标' else '报告期'
+                if frame is None or frame.empty or date_column not in frame.columns:
+                    raise ValueError('没有可用美股财报期间')
+                frame = frame.copy()
+                frame[date_column] = pd.to_datetime(frame[date_column], errors='coerce').dt.strftime('%Y-%m-%d')
+                frame = frame[frame[date_column].notna() & (frame[date_column] <= datetime.now().strftime('%Y-%m-%d'))]
+                dates = sorted(frame[date_column].unique(), reverse=True)[:8]
+                frame = frame[frame[date_column].isin(dates)].sort_values(date_column, ascending=False)
+                if statement_type != '主要指标':
+                    frame = frame[[column for column in ('报告期', '报告类型', '报告期名称', '项目代码', '项目名称', '金额') if column in frame]]
+                payload = {'status': 'ok', 'symbol': symbol, 'source': 'akshare_eastmoney_us',
+                           'statement_type': statement_type, 'period': period, 'timestamp': time.time(),
+                           'records': json.loads(frame.to_json(orient='records', date_format='iso', force_ascii=False)),
+                           'note': '保留供应商原始金额；财年不等于日历年，报告期不等于公告日期；币种按对应期间指标元数据。'}
+                if not payload['records']:
+                    raise ValueError('没有已结束的美股财报期间')
+            except Exception as exc:
+                logger.warning('美股财报不可用 %s %s: %s', symbol, statement_type, type(exc).__name__)
+                payload = {'status': 'unavailable', 'symbol': symbol, 'period': period,
+                           'timestamp': time.time(), 'records': []}
+            try:
+                self.cache.save_stock_data(symbol=symbol, data=json.dumps(payload, ensure_ascii=False), data_source=source)
+            except Exception:
+                logger.warning('美股财报缓存写入失败，保留查询结果')
+            if payload['status'] != 'ok':
+                return {}
+        date_column = 'REPORT_DATE' if statement_type == '主要指标' else '报告期'
+        records = payload.get('records', [])
+        dates = sorted({row[date_column] for row in records}, reverse=True)[:limit]
+        result = {**payload, 'records': [row for row in records if row[date_column] in dates]}
+        if statement_type != '主要指标':
+            metadata = self.get_financial_statements(symbol, '主要指标', 8, period=period)
+            result['period_metadata'] = {
+                row['REPORT_DATE'].replace('-', ''): {
+                    'currency': row.get('CURRENCY'), 'currency_abbr': row.get('CURRENCY_ABBR'),
+                    'ann_date': str(row.get('NOTICE_DATE') or '')[:10].replace('-', '') or None,
+                    'fiscal_year': str(row.get('REPORT_TYPE') or '')[:4],
+                    'name': row.get('SECURITY_NAME_ABBR'), 'org_type': row.get('ORGTYPE'),
+                    'indicators': {key: row.get(key) for key in ('ROE_AVG','ROA','GROSS_PROFIT_RATIO','NET_PROFIT_RATIO','CURRENT_RATIO','SPEED_RATIO','DEBT_ASSET_RATIO','TOTAL_ASSETS_TR')},
+                } for row in metadata.get('records', [])
+            }
+            if not result['period_metadata']:
+                result['warnings'] = ['未取得对应期间的币种及公告日期，不假定财报以美元编制。']
+        return result
+
     def _wait_for_rate_limit(self):
         """等待API限制"""
         current_time = time.time()
@@ -203,6 +342,7 @@ class OptimizedUSDataProvider:
         Returns:
             格式化的股票数据字符串
         """
+        symbol = symbol.strip().upper().removeprefix('US.').replace('-', '.')
         logger.info(f"📈 获取美股数据: {symbol} ({start_date} 到 {end_date})")
 
         # 检查缓存（除非强制刷新）
@@ -218,6 +358,7 @@ class OptimizedUSDataProvider:
             source_name_mapping = {
                 USDataSource.ALPHA_VANTAGE: "alpha_vantage",
                 USDataSource.YFINANCE: "yfinance",
+                USDataSource.AKSHARE: "akshare",
                 USDataSource.FINNHUB: "finnhub",
             }
 
@@ -237,7 +378,7 @@ class OptimizedUSDataProvider:
 
                     if cache_key:
                         cached_data = self.cache.load_stock_data(cache_key)
-                        if cached_data:
+                        if isinstance(cached_data, str) and f'数据期间: {start_date} 至 {end_date}' in cached_data and '[MARKET_DATA_UNAVAILABLE]' not in cached_data:
                             logger.info(f"⚡ [数据来源: 缓存-{source_name}] 从缓存加载美股数据: {symbol}")
                             return cached_data
 
@@ -257,7 +398,7 @@ class OptimizedUSDataProvider:
             source_priority = None
 
         # 如果没有配置优先级，使用默认顺序
-        if not source_priority:
+        if source_priority is None:
             # 默认顺序：yfinance > alpha_vantage > finnhub
             from tradingagents.dataflows.data_source_manager import USDataSource
             source_priority = [USDataSource.YFINANCE, USDataSource.ALPHA_VANTAGE, USDataSource.FINNHUB]
@@ -271,17 +412,22 @@ class OptimizedUSDataProvider:
                 self._wait_for_rate_limit()
 
                 # 根据数据源类型调用不同的方法
-                if source_name == 'finnhub':
+                if source_name == 'futu':
+                    from ..futu import get_stock_data
+                    formatted_data = get_stock_data(symbol, start_date, end_date)
+                elif source_name == 'finnhub':
                     formatted_data = self._get_data_from_finnhub(symbol, start_date, end_date)
                 elif source_name == 'alpha_vantage':
                     formatted_data = self._get_data_from_alpha_vantage(symbol, start_date, end_date)
+                elif source_name == 'akshare':
+                    formatted_data = self._get_data_from_akshare(symbol, start_date, end_date)
                 elif source_name == 'yfinance':
                     formatted_data = self._get_data_from_yfinance(symbol, start_date, end_date)
                 else:
                     logger.warning(f"⚠️ 未知的数据源类型: {source_name}")
                     continue
 
-                if formatted_data and "❌" not in formatted_data:
+                if formatted_data and "❌" not in formatted_data and "[MARKET_DATA_UNAVAILABLE]" not in formatted_data:
                     data_source = source_name
                     logger.info(f"✅ [数据来源: API调用成功-{source_name.upper()}] {source_name.upper()} 数据获取成功: {symbol}")
                     break  # 成功获取数据，跳出循环
@@ -294,64 +440,6 @@ class OptimizedUSDataProvider:
                 formatted_data = None
                 continue  # 尝试下一个数据源
 
-        # 如果所有配置的数据源都失败，尝试备用方案
-        if not formatted_data:
-            try:
-                # 检测股票类型
-                from tradingagents.utils.stock_utils import StockUtils
-                market_info = StockUtils.get_market_info(symbol)
-
-                if market_info['is_hk']:
-                    # 港股优先使用AKShare数据源
-                    logger.info(f"🇭🇰 [数据来源: API调用-AKShare] 尝试使用AKShare获取港股数据: {symbol}")
-                    try:
-                        from tradingagents.dataflows.interface import get_hk_stock_data_unified
-                        hk_data_text = get_hk_stock_data_unified(symbol, start_date, end_date)
-
-                        if hk_data_text and "❌" not in hk_data_text:
-                            formatted_data = hk_data_text
-                            data_source = "akshare_hk"
-                            logger.info(f"✅ [数据来源: API调用成功-AKShare] AKShare港股数据获取成功: {symbol}")
-                        else:
-                            raise Exception("AKShare港股数据获取失败")
-
-                    except Exception as e:
-                        logger.error(f"⚠️ [数据来源: API失败-AKShare] AKShare港股数据获取失败: {e}")
-                        # 备用方案：Yahoo Finance
-                        logger.info(f"🔄 [数据来源: API调用-Yahoo Finance备用] 使用Yahoo Finance备用方案获取港股数据: {symbol}")
-
-                        self._wait_for_rate_limit()
-                        ticker = yf.Ticker(symbol)  # 港股代码保持原格式
-                        data = ticker.history(start=start_date, end=end_date)
-
-                        if not data.empty:
-                            formatted_data = self._format_stock_data(symbol, data, start_date, end_date)
-                            data_source = "yfinance_hk"
-                            logger.info(f"✅ [数据来源: API调用成功-Yahoo Finance] Yahoo Finance港股数据获取成功: {symbol}")
-                        else:
-                            logger.error(f"❌ [数据来源: API失败-Yahoo Finance] Yahoo Finance港股数据为空: {symbol}")
-                else:
-                    # 美股使用Yahoo Finance
-                    logger.info(f"🇺🇸 [数据来源: API调用-Yahoo Finance] 从Yahoo Finance API获取美股数据: {symbol}")
-                    self._wait_for_rate_limit()
-
-                    # 获取数据
-                    ticker = yf.Ticker(symbol.upper())
-                    data = ticker.history(start=start_date, end=end_date)
-
-                    if data.empty:
-                        error_msg = f"未找到股票 '{symbol}' 在 {start_date} 到 {end_date} 期间的数据"
-                        logger.error(f"❌ [数据来源: API失败-Yahoo Finance] {error_msg}")
-                    else:
-                        # 格式化数据
-                        formatted_data = self._format_stock_data(symbol, data, start_date, end_date)
-                        data_source = "yfinance"
-                        logger.info(f"✅ [数据来源: API调用成功-Yahoo Finance] Yahoo Finance美股数据获取成功: {symbol}")
-
-            except Exception as e:
-                logger.error(f"❌ [数据来源: API异常] 数据获取失败: {e}")
-                formatted_data = None
-
         # 如果所有API都失败，生成备用数据
         if not formatted_data:
             error_msg = "所有美股数据源都不可用"
@@ -359,20 +447,15 @@ class OptimizedUSDataProvider:
             logger.warning(f"⚠️ [数据来源: 备用数据] 生成备用数据: {symbol}")
             return self._generate_fallback_data(symbol, start_date, end_date, error_msg)
 
-        # 保存到缓存
-        self.cache.save_stock_data(
-            symbol=symbol,
-            data=formatted_data,
-            start_date=start_date,
-            end_date=end_date,
-            data_source=data_source
-        )
-
-        logger.info(f"💾 [数据来源: {data_source}] 数据已缓存: {symbol}")
+        try:
+            self.cache.save_stock_data(symbol=symbol, data=formatted_data, start_date=start_date,
+                                       end_date=end_date, data_source=data_source)
+        except Exception:
+            logger.warning('美股分析缓存写入失败，保留已取得行情')
         return formatted_data
 
     def _format_stock_data(self, symbol: str, data: pd.DataFrame,
-                          start_date: str, end_date: str) -> str:
+                          start_date: str, end_date: str, data_source: str = "Yahoo Finance API") -> str:
         """格式化股票数据为字符串"""
 
         # 移除时区信息
@@ -385,6 +468,12 @@ class OptimizedUSDataProvider:
             if col in data.columns:
                 data[col] = data[col].round(2)
 
+        from tradingagents.tools.analysis.indicators import add_all_indicators
+        data = add_all_indicators(data, close_col='Close', high_col='High', low_col='Low')
+        data = data.loc[(data.index >= pd.Timestamp(start_date)) & (data.index <= pd.Timestamp(end_date))].copy()
+        if data.empty:
+            return '[MARKET_DATA_UNAVAILABLE] 请求区间没有有效美股行情'
+
         # 获取最新价格和统计信息
         latest_price = data['Close'].iloc[-1]
         price_change = data['Close'].iloc[-1] - data['Close'].iloc[0]
@@ -393,7 +482,7 @@ class OptimizedUSDataProvider:
         # 🔥 使用统一的技术指标计算函数
         # 注意：美股数据列名是大写的 Close, High, Low
         from tradingagents.tools.analysis.indicators import add_all_indicators
-        data = add_all_indicators(data, close_col='Close', high_col='High', low_col='Low')
+
 
         # 获取最新技术指标
         latest = data.iloc[-1]
@@ -405,6 +494,7 @@ class OptimizedUSDataProvider:
 - 股票代码: {symbol}
 - 数据期间: {start_date} 至 {end_date}
 - 数据条数: {len(data)}条
+- 实际数据日期: {data.index[-1].strftime("%Y-%m-%d")}
 - 最新价格: ${latest_price:.2f}
 - 期间涨跌: ${price_change:+.2f} ({price_change_pct:+.2f}%)
 
@@ -436,7 +526,7 @@ class OptimizedUSDataProvider:
 ## 📋 最近5日数据
 {data[['Open', 'High', 'Low', 'Close', 'Volume']].tail().to_string()}
 
-数据来源: Yahoo Finance API
+数据来源: {data_source}
 更新时间: {datetime.now(ZoneInfo(get_timezone_name())).strftime('%Y-%m-%d %H:%M:%S')}
 """
 
@@ -524,12 +614,22 @@ class OptimizedUSDataProvider:
             logger.error(f"❌ FINNHUB数据获取失败: {e}")
             return None
 
+    def _get_data_from_akshare(self, symbol: str, start_date: str, end_date: str) -> Optional[str]:
+        warmup_start = (pd.Timestamp(start_date) - pd.Timedelta(days=252)).strftime('%Y-%m-%d')
+        frame = self.get_daily_data(symbol, warmup_start, end_date, source='akshare')
+        if frame is None or frame.empty:
+            return None
+        frame = frame.copy()
+        frame['date'] = pd.to_datetime(frame['date'])
+        frame = frame.set_index('date').rename(columns=str.title)
+        return self._format_stock_data(symbol, frame, start_date, end_date, data_source="AKShare/新浪（前复权日线）")
+
     def _get_data_from_yfinance(self, symbol: str, start_date: str, end_date: str) -> str:
         """从 Yahoo Finance API 获取股票数据"""
         try:
             # 获取数据
-            ticker = yf.Ticker(symbol.upper())
-            data = ticker.history(start=start_date, end=end_date)
+            ticker = yf.Ticker(symbol.upper().removeprefix('US.').replace('.', '-'))
+            data = ticker.history(start=start_date, end=end_date, timeout=10)
 
             if data.empty:
                 error_msg = f"未找到股票 '{symbol}' 在 {start_date} 到 {end_date} 期间的数据"
@@ -610,24 +710,8 @@ class OptimizedUSDataProvider:
             return None
 
     def _generate_fallback_data(self, symbol: str, start_date: str, end_date: str, error_msg: str) -> str:
-        """生成备用数据"""
-        return f"""# {symbol} 美股数据获取失败
-
-## ❌ 错误信息
-{error_msg}
-
-## 📊 模拟数据（仅供演示）
-- 股票代码: {symbol}
-- 数据期间: {start_date} 至 {end_date}
-- 最新价格: ${random.uniform(100, 300):.2f}
-- 模拟涨跌: {random.uniform(-5, 5):+.2f}%
-
-## ⚠️ 重要提示
-由于API限制或网络问题，无法获取实时数据。
-建议稍后重试或检查网络连接。
-
-生成时间: {datetime.now(ZoneInfo(get_timezone_name())).strftime('%Y-%m-%d %H:%M:%S')}
-"""
+        """所有源失败时明确返回不可用，不生成模拟行情。"""
+        return f"[MARKET_DATA_UNAVAILABLE] {symbol} 美股行情不可用：{error_msg}。请求区间 {start_date} 至 {end_date}。"
 
 
 # 全局实例
@@ -675,6 +759,8 @@ def get_us_stock_data_cached(symbol: str, start_date: str, end_date: str,
 
     # 使用 end_date 作为目标日期，向前回溯指定天数
     start_date, end_date = get_trading_date_range(end_date, lookback_days=lookback_days)
+    start_date = original_start_date or start_date
+    end_date = original_end_date or end_date
 
     logger.info(f"📅 [美股智能日期] 原始输入: {original_start_date} 至 {original_end_date}")
     logger.info(f"📅 [美股智能日期] 回溯天数: {lookback_days}天")

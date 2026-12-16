@@ -66,13 +66,6 @@
             </el-button>
           </el-form-item>
 
-          <el-form-item>
-            <div class="login-tip">
-              <el-text type="info" size="small">
-                默认账号：admin / admin123（请登录后修改密码）
-              </el-text>
-            </div>
-          </el-form-item>
         </el-form>
       </el-card>
 

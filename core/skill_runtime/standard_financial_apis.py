@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from datetime import datetime, timedelta
 import re
@@ -176,7 +177,7 @@ def _is_annual_record(record: Dict[str, Any]) -> bool:
 def _dedupe_by_year(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     by_year: Dict[int, Dict[str, Any]] = {}
     for record in records:
-        year = _period_year(record.get("report_period") or record.get("report_date"))
+        year = _period_year(record.get("fiscal_year") or record.get("report_period") or record.get("report_date"))
         if year is None:
             continue
         existing = by_year.get(year)
@@ -390,6 +391,42 @@ def get_security_master(symbol: str) -> Dict[str, Any]:
                      resolved_by_name(是否通过名称解析)
             warnings: 警告信息列表
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    market = StockUtils.get_market_info(symbol)
+    if market.get('is_hk') or market.get('is_us'):
+        info = {}
+        if market.get('is_hk'):
+            from tradingagents.dataflows.interface import _get_enabled_hk_data_sources
+            if 'akshare' in _get_enabled_hk_data_sources():
+                from tradingagents.dataflows.providers.hk.improved_hk import get_improved_hk_provider
+                info = get_improved_hk_provider().get_stock_info(symbol)
+        if market.get('is_us'):
+            from tradingagents.dataflows.providers.us.optimized import get_optimized_us_data_provider
+            data = get_optimized_us_data_provider().get_financial_statements(symbol, '主要指标', 1)
+            latest = next(iter(data.get('records', [])), {})
+            from tradingagents.dataflows.providers.fundamentals import EastmoneyFundamentalsProvider
+            profile = EastmoneyFundamentalsProvider().get_company_profile(symbol)
+            if latest.get('SECURITY_NAME_ABBR') or profile.get('SECURITY_NAME_ABBR'):
+                info = {'symbol': data.get('symbol') or profile.get('SECURITY_CODE'), 'name': latest.get('SECURITY_NAME_ABBR') or profile.get('SECURITY_NAME_ABBR'),
+                        'currency': 'USD', 'reporting_currency': latest.get('CURRENCY'),
+                        'industry': profile.get('BELONG_INDUSTRY'), 'exchange': profile.get('BELONG_MARKET'),
+                        'source': 'eastmoney_company_profile' if profile else data.get('source')}
+        if not info.get('name'):
+            quote = get_current_valuation_snapshot(symbol)
+            info = {'symbol': quote.get('symbol'), 'name': quote.get('name'),
+                    'source': quote.get('data_source'), 'currency': quote.get('currency')}
+        name = info.get('name')
+        if name and str(name).startswith('港股'):
+            name = None
+        return {'status': 'success' if name else 'pending', 'query': str(symbol),
+                'symbol': info.get('symbol') or str(symbol).upper(), 'name': name,
+                'english_name': info.get('english_name'), 'industry': info.get('industry'),
+                'exchange': info.get('exchange'), 'currency': info.get('currency'),
+                'reporting_currency': info.get('reporting_currency'),
+                'data_source': info.get('source'),
+                'coverage': {'has_basic_info': bool(name), 'has_market_quote': False, 'resolved_by_name': False},
+                'warnings': list(info.get('warnings') or []) + ([] if name else ['没有取得可信公司信息，不使用A股目录替代。'])}
+
     original_query = str(symbol or "").strip()
     normalized_symbol, resolved_basic = _resolve_security_query_to_symbol(original_query)
     basic = resolved_basic or (get_stock_basic_info(normalized_symbol) if normalized_symbol else {}) or {}
@@ -900,16 +937,22 @@ def get_historical_financial_annual_series(
                      missing_years(缺失年份列表)
             warnings: 警告信息列表
     """
-    normalized_symbol = _normalize_symbol(symbol)
+    from tradingagents.utils.stock_utils import StockUtils
+    market = StockUtils.get_market_info(symbol)
+    text = str(symbol).strip().upper()
+    normalized_symbol = text if (market.get("is_hk") or market.get("is_us") or re.fullmatch(r"[A-Z]{1,5}[.-][A-Z]{1,2}", text)) else _normalize_symbol(symbol)
     requested_years = max(1, min(int(years or 10), 15))
     fetch_limit = max(requested_years * 4 + 8, 40)
     records = get_stock_financial_periods(normalized_symbol, source=source, limit=fetch_limit)
-    annual_records = _dedupe_by_year([record for record in records if _is_annual_record(record)])[:requested_years]
+    annual_records = _dedupe_by_year([
+        record for record in records
+        if (record.get("report_type") == "annual" if market.get("is_hk") or market.get("is_us") else _is_annual_record(record))
+    ])[:requested_years]
 
     output_records: List[Dict[str, Any]] = []
     for record in annual_records:
         period = str(record.get("report_period") or record.get("report_date") or "")
-        year = _period_year(period)
+        year = _period_year(record.get("fiscal_year") or period)
         revenue = _pick_number(record, "revenue", "oper_rev")
         net_profit = _pick_number(record, "net_profit", "n_income_attr_p", "net_income")
         operating_cashflow = _pick_number(record, "n_cashflow_act")
@@ -930,7 +973,7 @@ def get_historical_financial_annual_series(
             "gross_margin": _pick_number(record, "gross_margin", "grossprofit_margin"),
             "netprofit_margin": _pick_number(record, "netprofit_margin"),
             "operating_margin": _pick_number(record, "operating_margin", "operate_profit_margin"),
-            "expense_ratio": _pick_number(record, "expense_ratio") or _safe_div(
+            "expense_ratio": None if market.get("is_hk") or market.get("is_us") else _pick_number(record, "expense_ratio") or _safe_div(
                 sum(value for value in (
                     _pick_number(record, "oper_exp", "sell_exp"),
                     _pick_number(record, "admin_exp"),
@@ -942,6 +985,11 @@ def get_historical_financial_annual_series(
             "equity_multiplier": _safe_div(total_assets, total_equity),
             "operating_cashflow": operating_cashflow,
             "free_cashflow": free_cashflow,
+            "capex": capex,
+            "currency": record.get("currency"),
+            "amount_unit": record.get("amount_unit"),
+            "currency_source": record.get("currency_source"),
+            "field_sources": record.get("field_sources", {}),
             "total_assets": total_assets,
             "total_liab": total_liab,
             "total_equity": total_equity,
@@ -953,7 +1001,9 @@ def get_historical_financial_annual_series(
     latest_year = max(years_present) if years_present else None
     expected_years = list(range(latest_year, latest_year - requested_years, -1)) if latest_year else []
     missing_years = [year for year in expected_years if year not in years_present]
-    warnings: List[str] = []
+    warnings: List[str] = list(dict.fromkeys(
+        warning for record in annual_records for warning in record.get("warnings", [])
+    ))
     if len(output_records) < requested_years:
         warnings.append(f"仅获取到 {len(output_records)} 个年报期，少于请求的 {requested_years} 年。")
     if missing_years:
@@ -1123,6 +1173,37 @@ def get_historical_valuation_percentile(
                      （status 可能值: "success" | "insufficient_samples" | "no_data" | "unsupported_metric"）
             warnings: 警告信息列表
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    market = StockUtils.get_market_info(symbol)
+    if market.get('is_hk') or market.get('is_us'):
+        from tradingagents.dataflows.providers.valuation import AKShareValuationProvider
+        provider = AKShareValuationProvider()
+        output = {}
+        warnings = []
+        window = {}
+        for metric in metrics or ['pe_ttm', 'pb']:
+            native_metric = {'pb_mrq': 'pb'}.get(str(metric).lower(), str(metric).lower())
+            history = provider.get_history(symbol, native_metric, lookback_years, as_of_date)
+            window = history.get('window') or window
+            warnings.extend(history.get('warnings', []))
+            rows = history.get('records') or []
+            positive = [row['value'] for row in rows if row['value'] > 0]
+            latest = rows[0] if rows else {}
+            value = latest.get('value')
+            if value is None or value <= 0:
+                output[metric] = {'status': history.get('reason') or 'nonpositive_or_missing_current',
+                    'current_value': value, 'current_date': latest.get('date'), 'percentile': None,
+                    'sample_count': len(positive), 'coverage': history.get('coverage')}
+                continue
+            output[metric] = {'status': 'success' if len(positive) >= 60 else 'insufficient_samples',
+                'current_value': value, 'current_date': latest['date'], 'percentile': _percentile_rank(positive, value) if len(positive) >= 60 else None,
+                'median': median(positive), 'average': mean(positive), 'min': min(positive), 'max': max(positive),
+                'sample_count': len(positive), 'coverage': history.get('coverage'),
+                'excluded_nonpositive_samples': len(rows) - len(positive)}
+        return {'status': 'success' if any(value.get('status') == 'success' for value in output.values()) else 'partial_or_no_data',
+                'symbol': symbol, 'window': window, 'metrics': output, 'data_source': 'akshare_baidu',
+                'warnings': list(dict.fromkeys(warnings))}
+
     normalized_symbol = _normalize_symbol(symbol)
     requested_metrics = [str(item).strip().lower() for item in (metrics or ["pe_ttm", "pb", "ps_ttm"]) if str(item).strip()]
     metric_alias = {
@@ -1217,6 +1298,49 @@ def get_current_valuation_snapshot(symbol: str) -> Dict[str, Any]:
             data_source: 数据来源名称
             warnings: 警告信息列表
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    market = StockUtils.get_market_info(symbol)
+    if market.get('is_hk') or market.get('is_us'):
+        from tradingagents.dataflows.providers.futu import get_futu_config, get_snapshot, normalize_code
+        import math
+        code = normalize_code(symbol)
+        rows = get_snapshot([symbol]) if get_futu_config(code[:2]) else None
+        raw = next((row for row in rows or [] if row.get('code') == code), {})
+        metrics = {}
+        for field, source_field in (('pe', 'pe_ratio'), ('pe_ttm', 'pe_ttm_ratio'), ('pb', 'pb_ratio'), ('total_mv', 'total_market_val')):
+            value = _safe_float(raw.get(source_field))
+            metrics[field] = value if value is not None and math.isfinite(value) and value > 0 else None
+        metric_sources = {key: 'futu_market_snapshot' for key, value in metrics.items() if value is not None}
+        metric_dates = {key: str(raw.get('update_time') or '')[:10] for key in metric_sources}
+        warnings = ['供应商估值口径；非正数/缺失值留空，不跨币种计算PE/PB。']
+        from tradingagents.dataflows.providers.valuation import AKShareValuationProvider
+        provider = AKShareValuationProvider()
+        for metric in ('pe_ttm', 'pb'):
+            if metrics.get(metric) is not None:
+                continue
+            history = provider.get_history(symbol, metric, lookback_years=1)
+            warnings.extend(history.get('warnings', []))
+            latest = next(iter(history.get('records', [])), {})
+            value = _safe_float(latest.get('value'))
+            if value is not None and value > 0:
+                age = (datetime.now() - datetime.strptime(latest['date'], '%Y-%m-%d')).days
+                if age <= 7:
+                    metrics[metric] = value
+                    metric_sources[metric] = history.get('data_source')
+                    metric_dates[metric] = latest['date']
+                else:
+                    warnings.append(f'{metric}最近数据超过7个日历日，不作为当前估值。')
+        available = any(value is not None for value in metrics.values())
+        return {'status': 'success' if available else 'pending', 'symbol': code.split('.', 1)[1],
+                'name': raw.get('name'), 'current_price': _safe_float(raw.get('last_price')),
+                'currency': 'HKD' if market.get('is_hk') else 'USD',
+                'trade_date': max((date for date in metric_dates.values() if date), default=None),
+                'as_of': raw.get('update_time'), 'metrics': metrics,
+                'data_source': '+'.join(sorted(set(metric_sources.values()))) or None,
+                'reason': None if available else 'valuation_source_unavailable',
+                'metric_sources': metric_sources, 'metric_dates': metric_dates,
+                'warnings': list(dict.fromkeys(warnings + ['比率日期可能与股价日期不同，不据此反推EPS或市值。']))}
+
     normalized_symbol = _normalize_symbol(symbol)
     basic = get_stock_basic_info(normalized_symbol) or {}
     quote = get_market_quotes(normalized_symbol) or {}
@@ -1290,7 +1414,7 @@ def get_debt_solvency_trend(symbol: str, years: int = 10, source: Optional[str] 
     """
     series = get_historical_financial_annual_series(symbol, years=years, source=source)
     trend: List[Dict[str, Any]] = []
-    raw_records = get_stock_financial_periods(_normalize_symbol(symbol), source=source, limit=max(int(years or 10) * 4 + 8, 40))
+    raw_records = get_stock_financial_periods(series["symbol"], source=source, limit=max(int(years or 10) * 4 + 8, 40))
     raw_by_period = {str(item.get("report_period") or item.get("report_date") or ""): item for item in raw_records}
     for item in series.get("records") or []:
         raw = raw_by_period.get(str(item.get("report_period") or ""), {})
@@ -1615,6 +1739,10 @@ def get_peer_group(symbol: str, limit: int = 50) -> Dict[str, Any]:
             coverage: 覆盖信息 — peer_count(同行数), limit(请求上限)
             warnings: 警告信息列表
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    if not StockUtils.is_china_stock(symbol):
+        from tradingagents.dataflows.providers.fundamentals import EastmoneyFundamentalsProvider
+        return EastmoneyFundamentalsProvider().get_peers(symbol, limit=limit)
     master = get_security_master(symbol)
     industry = master.get("industry")
     warnings: List[str] = []
@@ -1873,6 +2001,24 @@ def get_peer_relative_valuation(symbol: str, metrics: Optional[List[str]] = None
                      industry_median, industry_min, industry_max, peer_count, peer_percentile}}
             warnings: 警告信息列表
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    if not StockUtils.is_china_stock(symbol):
+        group = get_peer_group(symbol, limit=peer_limit)
+        target = group.get('target') or {}
+        result = {}
+        for metric in metrics or ['pe_ttm', 'pb']:
+            field = {'pe':'pe_ttm','pb_mrq':'pb','ps':'ps_ttm'}.get(metric, metric)
+            value = _safe_float(target.get(field))
+            samples = [_safe_float(peer.get(field)) for peer in group.get('peers', [])]
+            valid = [v for v in samples if v is not None and math.isfinite(v) and v > 0]
+            result[metric] = {'current_value': value, 'industry_average': mean(valid) if valid else None,
+                'industry_median': median(valid) if valid else None, 'peer_count': len(valid),
+                'peer_percentile': _percentile_rank(valid, value) if value is not None and value > 0 and valid else None,
+                'premium_pct': (value/median(valid)-1)*100 if value is not None and value>0 and valid else None,
+                'valuation_date': target.get('valuation_date'), 'quote_timestamp': target.get('quote_timestamp')}
+        return {'status':'success' if any(v['peer_percentile'] is not None for v in result.values()) else 'partial_or_no_data',
+                'symbol':group.get('symbol'), 'industry':group.get('industry'), 'metrics':result,
+                'coverage':group.get('coverage'), 'data_source':group.get('data_source'), 'warnings':group.get('warnings', [])}
     requested = [str(item).lower() for item in (metrics or ["pe", "pb", "ps"]) if str(item).strip()]
     master = get_security_master(symbol)
     snapshot = get_current_valuation_snapshot(symbol)

@@ -14,6 +14,7 @@ const META_KEYS = new Set([
   'market_type',
   'analysts',
   'research_depth',
+  'research_brief',
   'execution_time',
   'tokens_used',
   'confidence_score',

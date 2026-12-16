@@ -175,6 +175,9 @@ def get_peer_comparison(
     Returns:
         str: 同业对比分析报告
     """
+    from tradingagents.utils.stock_utils import StockUtils
+    if not StockUtils.is_china_stock(ticker):
+        return '同业比较待核：当前工具尚无该市场的行业及可比公司数据，不使用A股目录替代。'
     try:
         from core.tools.sector_tools import get_peer_comparison_sync
         return get_peer_comparison_sync(ticker, trade_date, top_n)

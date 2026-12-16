@@ -1,0 +1,13 @@
+{
+    default_sni 47.100.0.155
+}
+47.100.0.155 {
+    encode gzip
+    tls {
+        issuer acme {
+            profile shortlived
+            disable_tlsalpn_challenge
+        }
+    }
+    reverse_proxy web:8000
+}

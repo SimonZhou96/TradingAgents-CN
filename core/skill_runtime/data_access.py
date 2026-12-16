@@ -6,12 +6,76 @@ Skill 运行时本地数据访问模块。
 """
 
 import logging
+import math
 import re
 from statistics import median
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+
+# 东方财富港股标准项目：代码仅在所属报表内有意义；精确名称用于核对口径。
+HK_FINANCIAL_FIELD_MAP = {
+    "利润表": {
+        "revenue": ("004001001", ("营业额",)),
+        "net_profit": ("004025002", ("股东应占溢利",)),
+        "net_income": ("004012999", ("除税后溢利",)),
+        "operate_profit": ("004010999", ("经营溢利",)),
+        "gross_profit": ("004007999", ("毛利",)),
+    },
+    "资产负债表": {
+        "total_assets": ("004009999", ("总资产",)),
+        "total_liab": ("004025999", ("总负债",)),
+        "total_equity": ("004030999", ("股东权益",)),
+        "total_cur_assets": ("004002999", ("流动资产合计",)),
+        "total_cur_liab": ("004011999", ("流动负债合计",)),
+        "total_nca": ("004001999", ("非流动资产合计",)),
+        "total_ncl": ("004020999", ("非流动负债合计",)),
+        "money_cap": ("004002010", ("现金及等价物",)),
+        "inventories": ("004002001", ("存货",)),
+        "accounts_receiv": ("004002003", ("应收帐款",)),
+    },
+    "现金流量表": {
+        "n_cashflow_act": ("003999", ("经营业务现金净额",)),
+        "n_cashflow_inv_act": ("005999", ("投资业务现金净额",)),
+        "n_cashflow_fin_act": ("007999", ("融资业务现金净额",)),
+        "capex": ("005005", ("购建固定资产",)),
+        "c_cash_equ_end_period": ("011999", ("期末现金",)),
+        "c_cash_equ_beg_period": ("011001", ("期初现金",)),
+    },
+}
+
+# 东方财富美股项目独立于港股项目；仅映射已核对的普通企业项目。
+US_FINANCIAL_FIELD_MAP = {
+    '利润表': {
+        'revenue': ('004001999', ('营业收入',)),
+        'net_profit': ('004015999', ('归属于母公司股东净利润',)),
+        'net_income': ('004013999', ('净利润',)),
+        'operate_profit': ('004009999', ('营业利润',)),
+        'gross_profit': ('004005999', ('毛利',)),
+    },
+    '资产负债表': {
+        'total_assets': ('004005999', ('总资产',)),
+        'total_liab': ('004011999', ('总负债',)),
+        'total_equity': ('004013999', ('归属于母公司股东权益',)),
+        'total_cur_assets': ('004001999', ('流动资产合计',)),
+        'total_cur_liab': ('004007999', ('流动负债合计',)),
+        'total_nca': ('004003999', ('非流动资产合计',)),
+        'total_ncl': ('004009999', ('非流动负债合计',)),
+        'money_cap': ('004001001', ('现金及现金等价物',)),
+        'inventories': ('004001008', ('存货',)),
+        'accounts_receiv': ('004001004', ('应收账款',)),
+    },
+    '现金流量表': {
+        'n_cashflow_act': ('003999', ('经营活动产生的现金流量净额',)),
+        'n_cashflow_inv_act': ('005999', ('投资活动产生的现金流量净额',)),
+        'n_cashflow_fin_act': ('007999', ('筹资活动产生的现金流量净额',)),
+        'capex': ('005002', ('购买固定资产',)),
+        'c_cash_equ_beg_period': ('011002', ('现金及现金等价物期初余额',)),
+        'c_cash_equ_end_period': ('011003', ('现金及现金等价物期末余额',)),
+    },
+}
 
 _COL_BASIC = "stock_basic_info"
 _COL_DAILY = "stock_daily_quotes"
@@ -691,6 +755,89 @@ def get_stock_financial_periods(
                 gross_margin, netprofit_margin, debt_to_assets, assets_to_eqt, current_ratio,
                 quick_ratio, cash_ratio
     """
+    from tradingagents.utils.stock_utils import StockUtils
+
+    market = StockUtils.get_market_info(symbol)
+    if market.get("is_hk") or market.get("is_us"):
+        if source not in (None, "akshare", "akshare_eastmoney", "akshare_eastmoney_us"):
+            return []
+        if market.get("is_hk"):
+            from tradingagents.dataflows.interface import _get_enabled_hk_data_sources
+            if "akshare" not in _get_enabled_hk_data_sources():
+                return []
+            from tradingagents.dataflows.providers.hk.improved_hk import get_improved_hk_provider
+            provider = get_improved_hk_provider()
+            normalized = provider._normalize_hk_symbol(symbol)
+            fields_by_statement = HK_FINANCIAL_FIELD_MAP
+        else:
+            from tradingagents.dataflows.providers.us.optimized import get_optimized_us_data_provider
+            provider = get_optimized_us_data_provider()
+            normalized = str(symbol).strip().upper().removeprefix('US.').replace('-', '.')
+            fields_by_statement = US_FINANCIAL_FIELD_MAP
+        periods = {}
+        for statement, fields in fields_by_statement.items():
+            payload = provider.get_financial_statements(normalized, statement, min(limit, 8))
+            for row in payload.get("records", []):
+                period = str(row.get("报告期") or row.get("REPORT_DATE") or "")[:10].replace("-", "")
+                if len(period) != 8 or not period.isdigit():
+                    continue
+                metadata = (payload.get("period_metadata") or {}).get(period, {})
+                record = periods.setdefault(period, {
+                    "symbol": normalized, "report_period": period, "report_date": period,
+                    "report_type": "annual", "ann_date": metadata.get("ann_date"),
+                    "fiscal_year": metadata.get("fiscal_year"),
+                    "source": payload.get("source") or "akshare_eastmoney", "currency": metadata.get("currency") or payload.get("currency"),
+                    "amount_unit": "provider_raw", "currency_source": "period_financial_indicator_metadata" if market.get("is_us") else "latest_financial_indicator_metadata",
+                    "raw_data": {}, "field_sources": {},
+                    "warnings": ["报表金额保留供应商原值，未执行万元/亿元换算；报告期不是公告日期。",
+                                 ("币种与公告日期按各报告期财务指标元数据匹配；缺失时不猜测。" if market.get("is_us") else "币种取自最新财务指标元数据，历史各期未逐期核对，不用于跨币种估值。"),
+                                 "CFO减购建固定资产支出仅为简化现金流指标，不能直接作为FCFF/FCFE。"],
+                })
+                record["raw_data"].setdefault(statement, []).append(row)
+                if market.get("is_us"):
+                    for field, source_field in (('roe','ROE_AVG'),('roa','ROA'),('current_ratio','CURRENT_RATIO'),
+                        ('quick_ratio','SPEED_RATIO'),('debt_to_assets','DEBT_ASSET_RATIO'),('asset_turnover','TOTAL_ASSETS_TR')):
+                        value = _safe_float((metadata.get('indicators') or {}).get(source_field))
+                        if value is not None and math.isfinite(value):
+                            record[field] = value
+                    if metadata.get('org_type') not in (None, '一般企业'):
+                        if '金融类报表未套用普通企业字段映射。' not in record['warnings']:
+                            record['warnings'].append('金融类报表未套用普通企业字段映射。')
+                        continue
+                record_currency = row.get("币种") or row.get("CURRENCY") or metadata.get("currency") or payload.get("currency")
+                if record_currency and record_currency != record.get("currency"):
+                    record["warnings"].append("同报告期币种存在冲突，不用于跨报表计算。")
+                    record["currency_conflict"] = True
+                code = str(row.get("项目代码") or row.get("STD_ITEM_CODE") or "")
+                name = str(row.get("项目名称") or row.get("STD_ITEM_NAME") or "")
+                for field, (expected_code, names) in fields.items():
+                    if (code and code != expected_code) or name not in names:
+                        continue
+                    amount = _safe_float(row.get("金额", row.get("AMOUNT")))
+                    if amount is None or not math.isfinite(amount):
+                        continue
+                    amount = abs(amount) if field == "capex" else amount
+                    if field in record["field_sources"] and record.get(field) != amount:
+                        record[field] = None
+                        record["warnings"].append(f"{field}存在冲突项目，保留为空。")
+                        record["field_sources"][field]["conflict"] = True
+                    elif not record["field_sources"].get(field, {}).get("conflict"):
+                        record[field] = amount
+                        record["field_sources"][field] = {"statement": statement, "code": code, "name": name}
+        for record in periods.values():
+            if record.get("currency_conflict"):
+                for field in record["field_sources"]:
+                    record[field] = None
+            revenue = record.get("revenue")
+            if revenue and revenue > 0:
+                for output, value in (("gross_margin", record.get("gross_profit")),
+                                      ("netprofit_margin", record.get("net_profit")),
+                                      ("operating_margin", record.get("operate_profit"))):
+                    record[output] = value / revenue * 100 if value is not None else None
+        return sorted(periods.values(), key=lambda item: item["report_period"], reverse=True)[:limit]
+    if not market.get("is_china"):
+        return []
+
     symbol = str(symbol).strip().zfill(6)
 
     candidate_sources = [source] if source else _get_sources()

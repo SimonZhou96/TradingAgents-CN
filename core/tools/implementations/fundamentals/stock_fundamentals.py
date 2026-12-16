@@ -111,8 +111,12 @@ def _load_recent_financial_data(ticker: str, limit: int = 4) -> Dict[str, Any]:
     """优先走缓存/持久化数据，缺失时再降级到在线 provider。"""
     from tradingagents.utils.stock_utils import StockUtils
 
+    market_info = StockUtils.get_market_info(ticker)
+    if not market_info.get('is_china'):
+        payload = _normalize_financial_payload(None)
+        payload.update(ticker=ticker, market_info=market_info, data_source='unsupported_market')
+        return payload
     normalized_ticker = _normalize_china_ticker(ticker)
-    market_info = StockUtils.get_market_info(normalized_ticker)
     payload = None
     data_source = 'unknown'
 
@@ -741,6 +745,10 @@ def get_stock_fundamentals_unified(
 
                 if hk_data and len(hk_data) > 100 and "❌" not in hk_data:
                     result_data.append(f"## 港股数据\n{hk_data}")
+                    from tradingagents.dataflows.providers.hk.improved_hk import get_hk_financial_indicators
+                    import json
+                    indicators = get_hk_financial_indicators(ticker)
+                    result_data.append('## 港股财务指标\n' + (json.dumps(indicators, ensure_ascii=False, default=str) if indicators else '待核：未取得真实财务指标，不能从行情推算财务数据。'))
                 else:
                     raise ValueError("港股数据质量不佳")
             except Exception as e:
@@ -752,18 +760,44 @@ def get_stock_fundamentals_unified(
             logger.info(f"🇺🇸 [统一基本面工具] 处理美股数据...")
 
             try:
-                from tradingagents.dataflows.interface import get_fundamentals_openai
-                us_data = get_fundamentals_openai(ticker, curr_date)
-                result_data.append(f"## 美股基本面数据\n{us_data}")
+                import json
+                from tradingagents.dataflows.providers.us.optimized import get_optimized_us_data_provider
+                data = get_optimized_us_data_provider().get_financial_statements(ticker, '主要指标', 4)
+                fields = ('SECURITY_NAME_ABBR','REPORT_DATE','REPORT_TYPE','NOTICE_DATE','CURRENCY','CURRENCY_ABBR',
+                          'BASIC_EPS','DILUTED_EPS','OPERATE_INCOME','PARENT_HOLDER_NETPROFIT','ROE_AVG','ROA',
+                          'GROSS_PROFIT_RATIO','NET_PROFIT_RATIO','DEBT_ASSET_RATIO','CURRENT_RATIO')
+                rows = [{key: row.get(key) for key in fields} for row in data.get('records', [])]
+                if rows:
+                    result_data.append('## 美股供应商财务指标\n' + json.dumps({'source': data.get('source'), 'records': rows,
+                        'note': '财报币种按各期字段，财报期不等于行情日期，不跨币种推算估值。'}, ensure_ascii=False))
+                else:
+                    result_data.append('## 美股财务指标待核\n已配置来源未提供可用财务指标，不使用A股数据或模拟财务值替代。')
             except Exception as e:
-                logger.error(f"❌ 美股数据获取失败: {e}")
-                result_data.append(f"## 美股基本面数据\n获取失败: {e}")
+                logger.warning('美股财务指标不可用: %s', type(e).__name__)
+                result_data.append('## 美股财务指标待核\n数据源查询失败，其他分析继续。')
 
         else:
             logger.warning(f"⚠️ [统一基本面工具] 未识别的股票市场: {ticker} -> {market_info['market_name']}")
             result_data.append(
                 f"## 市场识别结果\n{ticker} 未识别到受支持的股票市场，当前识别结果为 {market_info['market_name']}。"
             )
+
+        if is_hk or is_us:
+            try:
+                import json
+                from core.skill_runtime.standard_financial_apis import get_historical_valuation_percentile
+                valuation = get_historical_valuation_percentile(ticker, metrics=['pe_ttm', 'pb'], as_of_date=curr_date)
+                result_data.append('## 港美股历史估值分位\n' + json.dumps(valuation, ensure_ascii=False, default=str))
+                from core.skill_runtime.standard_financial_apis import get_peer_relative_valuation
+                if str(curr_date or '')[:10] < datetime.now().strftime('%Y-%m-%d'):
+                    peers = {'status':'pending','reason':'historical_peer_snapshot_unavailable',
+                             'warnings':['未取得分析日期的同行快照，不以当前同行估值替代历史数据。']}
+                else:
+                    peers = get_peer_relative_valuation(ticker, metrics=['pe_ttm','pb'], peer_limit=20)
+                result_data.append('## 港美股同业相对估值\n' + json.dumps(peers, ensure_ascii=False, default=str))
+            except Exception as exc:
+                logger.warning('历史估值暂不可用: %s', type(exc).__name__)
+                result_data.append('## 港美股历史估值待核\n查询失败，保留财报分析，不以当前EPS回填历史估值。')
 
         # 组合所有数据
         combined_result = f"""# {ticker} 基本面分析数据
@@ -790,21 +824,22 @@ def get_stock_fundamentals_unified(
 @tool
 @register_tool(
     tool_id="get_financial_statements",
-    name="最近季度财报明细",
-    description="获取A股最近几个季度的利润表（营业收入、营业成本、净利润等）、资产负债表和核心财务指标明细，并对主要利润表字段推导单季度口径",
+    name="财报明细（A股季度/港美股年度）",
+    description="获取A股季度利润表、资产负债表及指标，或港美股年度/实际报告期原始利润表与资产负债表；港美股保留原币种，不自动推导单季度口径",
     category="fundamentals",
     is_online=True,
     auto_register=True,
     capability_tags=["利润表", "资产负债表", "财务报表", "净利润", "营收", "营业收入", "营业成本", "A股", "财报"],
-    when_to_use="需要获取A股公司的最新季度财务报表，包括利润表和资产负债表时使用",
+    when_to_use="需要A股季度财报，或港美股（如01810、AAPL）年度或供应商实际报告期利润表和资产负债表时使用",
     tool_role_hint="primary",
     output_shape="structured_metrics",
 )
 def get_financial_statements(
-    ticker: Annotated[str, "A股股票代码，支持 000001 或 000001.SZ 形式"],
-    limit: Annotated[int, "返回最近几个季度，默认 4"] = 4
+    ticker: Annotated[str, "A股、港股或美股代码，如600519、01810、AAPL"],
+    limit: Annotated[int, "报告期数量：A股季度、港美股年度或实际报告期，默认4"] = 4,
+    period: Annotated[str, "港股：年度/报告期；美股：年报/单季报/累计季报；默认年度，不自动推导单季度"] = "年度"
 ) -> str:
-    """获取最近季度财报明细。
+    """获取A股季度财报或港美股年度/实际报告期原始财报。
 
     Args:
         ticker: A股股票代码，支持 "000001" 或 "000001.SZ" 形式
@@ -822,7 +857,7 @@ def get_financial_statements(
                 - 资产负债表: 资产总计/负债合计/股东权益合计/流动资产合计/流动负债合计/货币资金
                 - 核心财务指标: ROE/ROA/毛利率/净利率/资产负债率/流动比率/单季度净利率（推导）
 
-            若非 A 股市场返回提示字符串；
+            港美股返回包含原始三表及年度标准化结果的JSON字符串；
             若无数据返回 "{ticker} 暂未获取到最近季度财报明细。"；
             若异常返回 "获取 {ticker} 最近季度财报明细失败: ..." 字符串。
     """
@@ -832,8 +867,26 @@ def get_financial_statements(
         financial_data = _load_recent_financial_data(ticker, limit=load_limit)
         market_info = financial_data['market_info']
 
+        if market_info.get('is_hk') or market_info.get('is_us'):
+            from tradingagents.dataflows.providers.hk.improved_hk import get_improved_hk_provider
+            import json
+            if market_info.get('is_us'):
+                from tradingagents.dataflows.providers.us.optimized import get_optimized_us_data_provider
+                provider = get_optimized_us_data_provider()
+            else:
+                provider = get_improved_hk_provider()
+            rows = [provider.get_financial_statements(ticker, kind, limit, period=period) for kind in ('利润表', '资产负债表')]
+            result = {'status': 'ok' if all(rows) else 'pending', 'market': market_info.get('market_name'), 'statements': rows,
+                      'reason': None if all(rows) else '对应市场报表部分或全部不可用，缺失项不得推算。'}
+            if period in ('年度', '年报'):
+                try:
+                    from core.skill_runtime.standard_financial_apis import get_historical_financial_annual_series
+                    result['standardized_annual_series'] = get_historical_financial_annual_series(ticker, years=limit)
+                except Exception:
+                    result['warnings'] = ['年度标准化暂不可用，保留原始三表，不据此推算估值。']
+            return json.dumps(result, ensure_ascii=False)
         if not market_info.get('is_china'):
-            return f"{ticker} 当前仅支持中国A股财报明细查询，暂不支持 {market_info.get('market_name', '该市场')}。"
+            return f"{ticker} 财报明细待核：当前工具尚未适配该市场。"
 
         income_records = financial_data['income_statement']
         balance_records = financial_data['balance_sheet']
@@ -931,21 +984,22 @@ def get_financial_statements(
 @tool
 @register_tool(
     tool_id="get_cash_flow_statement",
-    name="最近季度现金流量表",
-    description="获取A股最近几个季度的现金流量表（经营现金流、投资现金流、筹资现金流、自由现金流），并对主要现金流字段推导单季度口径",
+    name="现金流量表（A股季度/港美股年度）",
+    description="获取A股季度现金流或港美股年度/实际报告期原始现金流报表；港美股不套用A股单季度推导口径",
     category="fundamentals",
     is_online=True,
     auto_register=True,
     capability_tags=["现金流", "现金流量表", "经营现金流", "自由现金流", "FCF", "资本支出", "CAPEX", "折旧", "A股"],
-    when_to_use="需要获取A股公司现金流量表，包括经营/投资/筹资现金流、自由现金流、资本支出等数据时使用",
+    when_to_use="需要A股季度或港美股（如01810、AAPL）年度或供应商实际报告期现金流报表时使用",
     tool_role_hint="primary",
     output_shape="structured_metrics",
 )
 def get_cash_flow_statement(
-    ticker: Annotated[str, "A股股票代码，支持 000001 或 000001.SZ 形式"],
-    limit: Annotated[int, "返回最近几个季度，默认 4"] = 4
+    ticker: Annotated[str, "A股、港股或美股代码，如600519、01810、AAPL"],
+    limit: Annotated[int, "报告期数量：A股季度、港美股年度或实际报告期，默认4"] = 4,
+    period: Annotated[str, "港股：年度/报告期；美股：年报/单季报/累计季报；默认年度，不自动推导单季度"] = "年度"
 ) -> str:
-    """获取最近季度现金流量表。
+    """获取A股季度或港美股年度/实际报告期现金流报表。
 
     Args:
         ticker: A股股票代码，支持 "000001" 或 "000001.SZ" 形式
@@ -964,7 +1018,7 @@ def get_cash_flow_statement(
                 - 单季度经营现金净额/归母净利润（推导）: 比值
                 - 报告期累计经营现金净额/归母净利润: 比值
 
-            若非 A 股市场返回提示字符串；
+            港美股返回包含原始三表及年度标准化结果的JSON字符串；
             若无数据返回 "{ticker} 暂未获取到最近季度现金流量表数据。"；
             若异常返回 "获取 {ticker} 最近季度现金流量表失败: ..." 字符串。
     """
@@ -974,8 +1028,19 @@ def get_cash_flow_statement(
         financial_data = _load_recent_financial_data(ticker, limit=load_limit)
         market_info = financial_data['market_info']
 
+        if market_info.get('is_hk') or market_info.get('is_us'):
+            from tradingagents.dataflows.providers.hk.improved_hk import get_improved_hk_provider
+            import json
+            if market_info.get('is_us'):
+                from tradingagents.dataflows.providers.us.optimized import get_optimized_us_data_provider
+                provider = get_optimized_us_data_provider()
+            else:
+                provider = get_improved_hk_provider()
+            data = provider.get_financial_statements(ticker, '现金流量表', limit, period=period)
+            return json.dumps({'status': 'ok' if data else 'pending', 'data': data,
+                               'reason': None if data else '对应市场现金流报表不可用，不使用A股接口替代。'}, ensure_ascii=False)
         if not market_info.get('is_china'):
-            return f"{ticker} 当前仅支持中国A股现金流量表查询，暂不支持 {market_info.get('market_name', '该市场')}。"
+            return f"{ticker} 现金流待核：当前工具尚未适配该市场。"
 
         cash_flow_records = financial_data['cash_flow']
         income_by_period = _index_by_period(financial_data['income_statement'])

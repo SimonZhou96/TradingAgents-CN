@@ -104,7 +104,7 @@ class TraderAgent(BaseAgent):
             if not ticker:
                 raise ValueError("Missing required parameters: ticker")
             
-            if not investment_plan:
+            if not investment_plan and not self._supports_report_only(state):
                 raise ValueError("Missing investment_plan")
             
             # 2. 收集所有相关报告
@@ -177,6 +177,9 @@ class TraderAgent(BaseAgent):
                 }
             }
     
+    def _supports_report_only(self, state: Dict[str, Any]) -> bool:
+        return False
+
     def _collect_all_reports(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """
         收集所有相关报告

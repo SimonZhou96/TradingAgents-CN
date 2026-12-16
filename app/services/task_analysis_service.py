@@ -781,6 +781,11 @@ class TaskAnalysisService:
         import json
         import re
 
+        research_brief = (
+            task.task_type == AnalysisTaskType.STOCK_ANALYSIS
+            and task.task_params.get("research_brief") is True
+        )
+
         # 🔑 关键：优先从 action_advice 中提取结构化决策（v2.0 引擎）
         # action_advice 是 ActionAdvisorV2 的输出，包含研究观察和 reasoning
         # final_trade_decision 是 RiskManagerV2 的输出，包含完整的风险评估报告（不应该用于 reasoning）
@@ -993,10 +998,6 @@ class TaskAnalysisService:
                         except Exception as e:
                             self.logger.warning(f"⚠️ [TaskAnalysisService] 从 investment_plan 提取 risk_score 失败: {e}")
                 
-                # 如果还是没有，使用默认值
-                if risk_score is None:
-                    risk_score = 0.5
-                    self.logger.warning(f"⚠️ [TaskAnalysisService] 未找到 risk_score，使用默认值 0.5")
                 
                 decision_dict = {
                     "action": final_trade_decision.get("action") or final_trade_decision.get("analysis_view", "中性"),
@@ -1018,8 +1019,8 @@ class TaskAnalysisService:
                     "action": temp_dict.get("action", "中性"),
                     "target_price": temp_dict.get("target_price"),
                     "price_analysis_range": temp_dict.get("price_analysis_range"),  # 🔥 新增：价格区间
-                    "confidence": temp_dict.get("confidence", 0.5),
-                    "risk_score": temp_dict.get("risk_score", 0.5),
+                    "confidence": temp_dict.get("confidence"),
+                    "risk_score": temp_dict.get("risk_score"),
                     "reasoning": temp_dict.get("reasoning", "暂无分析推理")
                 }
                 self.logger.info(f"✅ [TaskAnalysisService] 从 final_trade_decision (文本) 提取决策: action={decision_dict.get('action')}, target_price={decision_dict.get('target_price')}, risk_score={decision_dict.get('risk_score')}, reasoning长度={len(decision_dict.get('reasoning', ''))}")
@@ -1074,11 +1075,11 @@ class TaskAnalysisService:
         # 4. 如果都没有，使用默认值
         if not decision_dict:
             decision_dict = {
-                "action": "中性",
+                "action": "待核",
                 "target_price": None,
                 "price_analysis_range": None,  # 🔥 新增：价格区间
-                "confidence": 0.5,
-                "risk_score": 0.5,
+                "confidence": None,
+                "risk_score": None,
                 "reasoning": "暂无分析推理"
             }
             self.logger.warning(f"⚠️ [TaskAnalysisService] 未找到决策信息，使用默认决策")
@@ -1356,7 +1357,7 @@ class TaskAnalysisService:
         self.logger.info(f"🔍 [TaskAnalysisService] ========== 生成 summary 和 recommendation ==========")
         
         # 1. 生成 summary（分析概览）- 🔥🔥🔥 最高优先级：从 LLM 返回的 investment_plan 中提取完整的 summary
-        summary = ""
+        summary = (reports.get("trader_investment_plan") or "") if research_brief else ""
         
         # 1.1 优先从 investment_plan（research_manager_v2 的输出）中提取完整的 summary
         investment_plan_raw = raw_result.get("investment_plan", "")
@@ -1455,9 +1456,21 @@ class TaskAnalysisService:
         self.logger.info(f"🔍 [TaskAnalysisService] recommendation 长度: {len(recommendation)}, 内容: {recommendation[:200]}")
         self.logger.info(f"🔍 [TaskAnalysisService] decision.reasoning 长度: {len(reasoning)}, 内容: {reasoning[:200]}")
 
+        market_data_unavailable = '[MARKET_DATA_UNAVAILABLE]' in (
+            reports.get('market_report', '') or str(raw_result.get('market_report', ''))
+        )
+        if market_data_unavailable:
+            decision_dict = {'analysis_view': '待核', 'confidence': None, 'risk_score': None,
+                             'reasoning': '核心行情不可用，本次报告不能形成有效研究结论。'}
+            summary = '研究不可用：核心行情缺失，需恢复数据后重新分析。'
+            recommendation = summary
+            key_points = ['核心行情缺失，其他维度仅供排查，不构成方向性判断。']
+
         # 计算风险等级（基于 risk_score）
-        risk_score = decision_dict.get("risk_score", 0.5)
-        if risk_score < 0.3:
+        risk_score = decision_dict.get("risk_score")
+        if risk_score is None:
+            risk_level = "待核"
+        elif risk_score < 0.3:
             risk_level = "低"
         elif risk_score < 0.6:
             risk_level = "中等"
@@ -1522,6 +1535,19 @@ class TaskAnalysisService:
         self.logger.info(f"🔍 [TaskAnalysisService] decision 格式化: {decision_dict.get('action')} -> {formatted_decision.get('action')}")
         self.logger.info(f"🔍 [TaskAnalysisService] decision.risk_score = {formatted_decision.get('risk_score')}")
 
+        performance_metrics = dict(raw_result.get("performance_metrics") or {})
+        performance_metrics.setdefault("metering_status", "unavailable")
+        expected_reports = task.task_params.get("selected_analysts") or []
+        report_keys = {"market": "market_report", "fundamentals": "fundamentals_report",
+                       "news": "news_report", "social": "sentiment_report"}
+        performance_metrics["report_coverage"] = {
+            "available_reports": [key for key, value in reports.items() if value],
+            "missing_requested_reports": [report_keys.get(name, name) for name in expected_reports
+                                          if not reports.get(report_keys.get(name, name))],
+            "market_data_status": "unavailable" if "[MARKET_DATA_UNAVAILABLE]" in str(reports.get("market_report", "")) else "unverified",
+            "note": "任务完成仅表示流程执行结束；章节存在不代表底层数据完整，具体限制见各章节。",
+        }
+
         # 构建格式化结果（基础字段，不包含 state 和 detailed_analysis）
         formatted_result = {
             "analysis_id": str(uuid.uuid4()),
@@ -1530,11 +1556,12 @@ class TaskAnalysisService:
             "analysis_date": task.task_params.get("analysis_date") or datetime.now().strftime("%Y-%m-%d"),
             "summary": summary or "分析完成",
             "recommendation": recommendation or "请查看详细报告",
-            "confidence_score": formatted_decision.get("confidence", 0.5),
+            "confidence_score": formatted_decision.get("confidence"),
             "risk_level": risk_level,
             "key_points": key_points,  # 🔥 关键要点（从 reasoning 或 summary 中提取）
             "execution_time": task.execution_time or 0,
             "tokens_used": raw_result.get("tokens_used", 0),
+            "performance_metrics": performance_metrics,
             "analysts": task.task_params.get("selected_analysts", []),
             "research_depth": task.task_params.get("research_depth", "快速"),
             "reports": reports,
@@ -1543,6 +1570,15 @@ class TaskAnalysisService:
             "quick_model": quick_model,
             "deep_model": deep_model,
         }
+
+        if research_brief:
+            formatted_result.update(
+                research_brief=True,
+                recommendation=summary if market_data_unavailable else "请查看研究简报",
+                confidence_score=None,
+                risk_level=None,
+                decision={},
+            )
 
         # 透传工作流引擎生成的 report_manifest（自定义工作流产出物描述）
         if raw_result.get("report_manifest"):
@@ -1595,7 +1631,7 @@ class TaskAnalysisService:
             '看涨': '乐观',  # 兼容旧数据
             '看跌': '审慎',
         }
-        action = decision.get('action', '中性')
+        action = decision.get('analysis_view') or decision.get('action') or '待核'
         chinese_action = action_translation.get(action, action)
 
         # 🔥 重要：reasoning 应该从 decision 中提取，如果 decision 没有 reasoning，使用默认值
@@ -1607,21 +1643,21 @@ class TaskAnalysisService:
         self.logger.info(f"🔍 [TaskAnalysisService._format_decision_dict] decision 字段: {list(decision.keys())}")
         self.logger.info(f"🔍 [TaskAnalysisService._format_decision_dict] reasoning 长度: {len(reasoning)}, 内容: {reasoning[:200]}")
 
-        # 🔥 确保 confidence 是 0-1 的小数（前端期望）
-        confidence = float(decision.get('confidence', 0.5))
-        if confidence > 1:
-            # 如果 LLM 返回的是 0-100 的整数，转换为 0-1 的小数
-            confidence = confidence / 100.0
-
-        # 🔥 确保 risk_score 是 0-1 的小数（前端期望）
-        risk_score = decision.get('risk_score')
-        if risk_score is not None:
-            risk_score = float(risk_score)
-            if risk_score > 1:
-                risk_score = risk_score / 100.0
-        else:
-            risk_score = 0.5  # 默认值
-            self.logger.warning(f"⚠️ [TaskAnalysisService._format_decision_dict] decision 中没有 risk_score，使用默认值 0.5")
+        import math
+        scores = {}
+        for field in ('confidence', 'risk_score'):
+            value = decision.get(field)
+            try:
+                value = float(value) if value is not None else None
+                if value is not None and value > 1:
+                    value /= 100.0
+                if value is not None and (not math.isfinite(value) or not 0 <= value <= 1):
+                    value = None
+            except (ValueError, TypeError):
+                value = None
+            scores[field] = value
+        confidence = scores['confidence']
+        risk_score = scores['risk_score']
 
         # 🔥 合规修改：返回 price_analysis_range（价格区间），而不是 target_price（具体价格）
         # 提取 price_analysis_range（如果存在）
@@ -1679,14 +1715,20 @@ class TaskAnalysisService:
         """
         import re
 
-        # 提取动作（统一使用合规研究结论倾向术语）
-        action = '中性'  # 默认
-        if re.search(r'(强烈)?买入|建议买入|看多|BUY|STRONG_BUY|看涨|乐观', text, re.IGNORECASE):
-            action = '乐观'
-        elif re.search(r'(强烈)?卖出|建议卖出|看空|减持|SELL|STRONG_SELL|看跌|审慎', text, re.IGNORECASE):
-            action = '审慎'
-        elif re.search(r'持有|观望|等待|HOLD|中性', text, re.IGNORECASE):
-            action = '中性'
+        import json
+        # 优先读取最终输出的结构化结论，不扫描情景讨论中的方向词。
+        for match in re.finditer(r'\{', text):
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(text[match.start():])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, dict) and ('analysis_view' in parsed or 'action' in parsed):
+                parsed.setdefault('reasoning', parsed.get('summary') or '')
+                return self._format_decision_dict(parsed)
+        action = '待核'
+        conclusion = re.search(r'(?:^|[\n。；])\s*(?:\*\*)?(?:最终结论|研究结论|研究判断|结论倾向|分析观点|研究观点|观点|analysis_view|action)(?:\*\*)?[：:\s]*[⚪🟢🔴]*\s*(中性|乐观|审慎|待核|HOLD|BUY|SELL)', text, re.IGNORECASE)
+        if conclusion:
+            action = conclusion.group(1)
 
         # 提取目标价格
         target_price = None
@@ -1709,8 +1751,8 @@ class TaskAnalysisService:
                     continue
 
         # 提取置信度
-        confidence = 0.7  # 默认
-        confidence_match = re.search(r'置信度[：:]?\s*(\d+(?:\.\d+)?)', text)
+        confidence = None
+        confidence_match = re.search(r'(?:置信度|信心度)[：:]?\s*(\d+(?:\.\d+)?)', text)
         if confidence_match:
             try:
                 confidence = float(confidence_match.group(1))
@@ -1720,8 +1762,8 @@ class TaskAnalysisService:
                 pass
 
         # 提取风险评分
-        risk_score = 0.5  # 默认
-        risk_match = re.search(r'风险[评分得分][：:]?\s*(\d+(?:\.\d+)?)', text)
+        risk_score = None
+        risk_match = re.search(r'风险(?:评分|得分)[：:]?\s*(\d+(?:\.\d+)?)', text)
         if risk_match:
             try:
                 risk_score = float(risk_match.group(1))
@@ -2042,6 +2084,7 @@ class TaskAnalysisService:
                 user_id=str(task.user_id) if task.user_id else None,
                 performance_metrics=result.get("performance_metrics", {}),
                 task_type=str(task.task_type),
+                research_brief=result.get("research_brief") is True,
             )
 
             self.logger.info(f"✅ 分析结果已保存到 analysis_reports: analysis_id={analysis_id}, task_id={task.task_id}")
