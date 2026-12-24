@@ -190,6 +190,9 @@ def _rebuild_report_modules(raw_result: Dict[str, Any], existing_reports: Option
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
+from .weekly import weekly_router
+router.include_router(weekly_router)
+
 class ReportFilter(BaseModel):
     """报告筛选参数"""
     search_keyword: Optional[str] = None

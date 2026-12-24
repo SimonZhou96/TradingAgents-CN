@@ -6,6 +6,7 @@
         <el-icon><Document /></el-icon>
         分析报告
       </h1>
+      <el-link href="/api/reports/weekly/home" type="primary">每周 AI 选股</el-link>
       <p class="page-description">
         查看和管理股票分析报告，支持多种格式导出（批量导出最多 10 个）
       </p>

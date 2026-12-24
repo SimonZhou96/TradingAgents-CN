@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+root=/opt/weekly-ai-screener
+cd /opt/tradingagents-cn
+python3 - <<'PY'
+from pathlib import Path
+from shutil import copy2
+base=Path('/opt/weekly-ai-screener')
+target=Path('compose.yml')
+original=target.read_text()
+if '/opt/weekly-ai-screener/' in original:raise SystemExit(0)
+copy2(target,base/'compose.original')
+files=['app/routers/weekly.py','app/routers/weekly.html','app/routers/reports.py','weekly/core.py','weekly/__init__.py']
+volumes=''.join(f'      - {base}/{f}:/app/{f}:ro\n' for f in files)
+pos=original.index('    volumes:\n',original.index('  web:'))+len('    volumes:\n')
+(base/'compose.next').write_text(original[:pos]+volumes+original[pos:])
+PY
+docker compose --project-directory "$PWD" -f "$root/compose.next" config --quiet
+cmp -s compose.yml "$root/compose.next" && exit 0
+cmp compose.yml "$root/compose.original"
+cp "$root/compose.next" compose.yml
+if docker compose up -d --no-deps --no-build --wait --wait-timeout 170 web && docker exec tradingagents-cn-web-1 python -c 'import requests; r=requests.get("http://127.0.0.1:8000/api/reports/weekly/home",timeout=8);assert r.status_code==200 and "weekly" in r.text'; then
+    echo WEEKLY_WEB_OK
+else
+    cp "$root/compose.original" compose.yml
+    docker compose up -d --no-deps --no-build --wait web
+    exit 1
+fi

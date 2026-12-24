@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly AI research and ranking
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/weekly-ai-screener
+ExecStart=/bin/bash /opt/weekly-ai-screener/deploy/weekly/run -m weekly.runner
+TimeoutStartSec=32h
+Nice=10

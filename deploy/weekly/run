@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+cd /opt/weekly-ai-screener
+umask 077
+exec 8>/run/weekly-ai-screener.lock
+flock -n 8 || exit 0
+envfile=$(mktemp /run/screening.env.XXXXXX)
+trap 'rm -f "$envfile"' EXIT
+docker inspect tradingagents-cn-web-1 --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^MONGODB_(HOST|PORT|DATABASE|AUTH_SOURCE|USERNAME|PASSWORD)=' >"$envfile"
+grep -E '^FEISHU_(APP_ID|APP_SECRET|CHAT_ID)=' /opt/moneymanager-weekly/weekly.env >>"$envfile"
+WEEKLY_URL=https://$(awk '/default_sni/ {print $2}' /opt/tradingagents-cn/Caddyfile)
+export WEEKLY_URL
+docker run --rm -e WEEKLY_URL --name weekly-ai-screener --network tradingagents-cn_default --init --memory=384m --memory-swap=384m --cpus=.75 --cap-drop=ALL --security-opt=no-new-privileges --env-file "$envfile" -e TZ=Asia/Shanghai -e PYTHONPATH=/weekly:/weekly/deps:/feishu -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD:/weekly:ro" -v /opt/moneymanager-weekly/app:/feishu:ro -v /data/moneymanager/weekly-screening:/input:ro -v /data/weekly-ai-screener:/data/weekly -v "$PWD/fonts/usr/share/fonts/truetype/wqy:/usr/share/fonts/truetype/wqy:ro" -w /weekly --entrypoint python tradingagents-cn/web:ecs-4e64cbdc "$@"

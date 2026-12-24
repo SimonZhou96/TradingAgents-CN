@@ -1,0 +1,70 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>每周 AI 选股</title>
+<style>
+body{font:16px/1.65 system-ui;color:#133549;background:#f4f7f9;margin:0}main{max-width:1080px;margin:auto;padding:26px 5%}a{color:#086861}h1{font-size:29px;margin-bottom:15px}button,select{font:inherit;border:1px solid #bacbd0;border-radius:6px;background:white;color:#133549;padding:5px 13px;margin:3px;cursor:pointer}button:hover{background:#e5f3ef}pre{white-space:pre-wrap;font:inherit}article{background:white;border-left:3px solid #008677;margin:14px 0;padding:12px 18px;overflow-wrap:anywhere}summary{cursor:pointer}#msg{color:#8e3c19}h3{margin:4px 0}label{margin-right:8px}input{width:65px;padding:6px}
+</style>
+<main><a href="/reports">返回分析报告</a><h1>每周 AI 选股</h1><p id="msg">正在读取周任务…</p>
+<div id="nav"></div><div id="summary"></div><div id="pool"></div><details><summary>策略复盘与费用</summary><pre id="review"></pre></details>
+<details id="config" hidden><summary>下周参数</summary><form id="form"></form></details></main>
+<script>
+const $=id=>document.getElementById(id), root='/api/reports/weekly/'
+async function api(p,method='GET',body){
+ const h={'Content-Type':'application/json'}
+ if(localStorage.getItem('auth-token'))h.Authorization='Bearer '+localStorage.getItem('auth-token')
+ if(localStorage.getItem('app-token'))h['X-App-Token']=localStorage.getItem('app-token')
+ const res=await fetch(root+p,{method,body:JSON.stringify(body),headers:h})
+ if(!res.ok)throw Error([401,403].includes(res.status)?'请登录报告所属账号后再查看。':'请求失败 '+res.status)
+ return p.includes('/files/')?res.blob():res.json()
+}
+function el(parent,name,value){const n=document.createElement(name);n.textContent=value;parent.append(n);return n}
+function fail(e){$('msg').textContent=e.message}
+function btn(p,label,fn){const b=el(p,'button',label);b.onclick=()=>Promise.resolve().then(fn).catch(fail)}
+async function show(run){
+ const k='runs/'+run._id+'/',box=$('summary'),pool=$('pool')
+ box.replaceChildren();pool.replaceChildren()
+ $('msg').textContent=run._id+'　'+run.status+'　候选 '+run.total+' 只　'+(run.error||'')
+ if(run.published){
+ const item=await api(k+'report')
+ el(box,'pre',item.summary)
+ for(const ext of ['pdf','xlsx'])btn(box,'下载 '+ext.toUpperCase(),async()=>{const a=document.createElement('a');a.href=URL.createObjectURL(await api(k+'files/'+ext));a.download=run._id+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)})
+ async function list(m,page){
+ const stocks=await api(k+'stocks?market='+m+'&page='+page)
+ pool.replaceChildren()
+ for(const [key,label] of Object.entries({'':'全量',A:'A股',HK:'港股',US:'美股'}))btn(pool,label,()=>list(key,1))
+ for(const s of stocks){
+ const n=el(pool,'article',''),v=s.final||s.initial||{}
+ el(n,'h3',s.symbol+' '+s.name+'　'+(s.selected?'入选 第'+s.rank+'名':s.final?'深研':s.initial?'初评':'资料不足')+'　'+(v.score??''))
+ el(n,'p',v.reason||s.errors?.join(' ')||run.error||'资料缺失')
+ if(s.link){const a=el(n,'a','查看个股研究');a.href='/reports/view/weekly_'+run._id+'_'+s.symbol}
+ }
+ if(page>1)btn(pool,'上一页',()=>list(m,page-1))
+ if(stocks.length===100)btn(pool,'下一页',()=>list(m,page+1))
+ }
+ await list('',1)
+ }
+ const costs=await api(k+'costs')
+ $('review').textContent='本周已用含预留 '+((costs.ledger?.spent||0)/1e6)+' 元，共 '+costs.calls.length+' 次调用。'
+ for(const v of await api('reviews'))$('review').textContent+='\n'+v.week+' '+v.market+'　精选 '+(v.groups['精选'].mean??'待核')+'%　原池 '+(v.groups['原始池'].mean??'待核')+'%　'+v.benchmark+' '+(v.benchmark_pct??'待核')+'%'
+}
+async function init(){
+ const runs=await api('runs')
+ $('msg').textContent='等待本周技术筛选结果。'
+ $('msg').textContent='等待周六技术筛选文件。'
+ for(const item of runs)btn($('nav'),item._id,()=>show(item))
+ if(runs.length)await show(runs[0])
+ let cfg
+ try{cfg=await api('config')}catch{return}
+ $('config').hidden=false
+ const f=$('form')
+ if(runs.length){
+   const rec=runs[0]
+   if(rec.status==='PARTIAL'&&!rec.published)btn($('nav'),'重试未完成研究',async()=>{await api('runs/'+rec._id+'/retry','POST');$('msg').textContent='等待调度器重试'})
+   if(rec.published)btn($('nav'),'重发周报',async()=>{if(confirm('确认重新发送本周摘要和两份附件到飞书群？')){await api('runs/'+rec._id+'/redeliver','POST');$('msg').textContent='已提交重发'}})
+ }
+
+ for(const [key,label] of Object.entries({threshold:'直接深研门槛',deep:'每市深研',top:'每市名额',minimum:'最低分',coverage:'覆盖率',limit:'周预算（元）',cost_bps:'单边成本（基点）'})){
+ const input=el(el(f,'label',label),'input','');input.type='number';input.name=key;input.value=cfg[key]}
+ el(f,'button','保存')
+ f.onsubmit=async e=>{e.preventDefault();try{await api('config','PUT',Object.fromEntries(Array.from(new FormData(f),([k,v])=>[k,+v])));$('msg').textContent='已保存，下批生效'}catch(err){fail(err)}}
+}
+init().catch(fail)
+</script></html>
